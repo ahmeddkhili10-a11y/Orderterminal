@@ -265,7 +265,7 @@ Every panel, from the DOM ladder to the edge finder, is registered in one list w
 
 ## Hidden panels pause
 
-A workspace you are not looking at stays mounted, so it keeps its state, but its panels stop reloading candles and redrawing. They catch up the moment they are shown. This one hook cut the idle CPU of a full layout by more than half:
+A workspace you are not looking at stays mounted, so it keeps its state, but its panels stop reloading candles and redrawing. They catch up the moment they are shown. Without it, every hidden chart in every workspace would keep working for nobody:
 
 @@code src/ui/visible.tsx | // Whether a panel is on show | 12
 
