@@ -33,7 +33,8 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..');
 const { chromium } = createRequire(path.join(repo, 'package.json'))('playwright');
 const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-const norm = (s) => s.replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/[–—]/g, '-').replace(/\s+/g, ' ').trim().toLowerCase();
+// compared without spaces: a heading that wraps loses the space at the break in its bookmark
+const norm = (s) => s.replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/[–—]/g, '-').replace(/\s+/g, '').toLowerCase();
 const LANG = { '.mjs': 'javascript', '.js': 'javascript', '.cjs': 'javascript', '.ts': 'typescript', '.tsx': 'typescript', '.json': 'json', '.css': 'css', '.yml': 'yaml', '.html': 'xml', '.py': 'bash' };
 
 const BOX = {
@@ -105,18 +106,24 @@ function pre(md) {
 function structure(html) {
   const toc = [];
   let ch = 0;
+  let plain = 0;
+  let label = '';
   let sec = 0;
   html = html.replace(/<h([12])>([\s\S]*?)<\/h\1>/g, (_, lv, inner) => {
-    const text = inner.replace(/<[^>]+>/g, '').trim();
     if (lv === '1') {
       ch++;
       sec = 0;
-      toc.push({ lv: 1, n: ch, text });
-      return `<h1 id="c${ch}"><span class="kick">Chapter ${ch}</span>${inner}</h1>`;
+      // "Lesson 10 · The tape" → its own kicker ("Lesson 10") and number; otherwise "Chapter N"
+      const m = /^(\w+(?: \w+)? (\d+[a-z]?))\s*·\s*([\s\S]+)$/.exec(inner.trim());
+      const kick = m ? m[1] : `Chapter ${++plain}`;
+      label = m ? m[2] : String(plain);
+      const title = m ? m[3] : inner;
+      toc.push({ lv: 1, n: label, id: `c${ch}`, text: title.replace(/<[^>]+>/g, '').trim() });
+      return `<h1 id="c${ch}"><span class="kick">${kick}</span>${title}</h1>`;
     }
     sec++;
-    toc.push({ lv: 2, n: `${ch}.${sec}`, text });
-    return `<h2 id="c${ch}s${sec}"><span class="num">${ch}.${sec}</span> ${inner}</h2>`;
+    toc.push({ lv: 2, n: `${label}.${sec}`, id: `c${ch}s${sec}`, text: inner.replace(/<[^>]+>/g, '').trim() });
+    return `<h2 id="c${ch}s${sec}"><span class="num">${label}.${sec}</span> ${inner}</h2>`;
   });
   return { html, toc };
 }
@@ -124,7 +131,7 @@ function structure(html) {
 function page(book, body, toc) {
   const css = readFileSync(path.join(here, 'style.css'), 'utf8');
   const tocHtml = toc
-    .map((t) => (t.lv === 1 ? `<li class="c"><span class="n">${t.n}</span><a class="t" href="#c${t.n}">${esc(t.text)}</a><span class="dots"></span><span class="pg"></span></li>` : `<li class="s"><span class="n">${t.n}</span><span class="t">${esc(t.text)}</span><span class="dots"></span><span class="pg"></span></li>`))
+    .map((t) => (t.lv === 1 ? `<li class="c"><span class="n">${t.n}</span><a class="t" href="#${t.id}">${esc(t.text)}</a><span class="dots"></span><span class="pg"></span></li>` : `<li class="s"><span class="n">${t.n}</span><span class="t">${esc(t.text)}</span><span class="dots"></span><span class="pg"></span></li>`))
     .join('');
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${esc(book.title)} — ${esc(BUNDLE.title)}</title>
 <style>:root{--acc:${book.accent}}${css}</style></head><body>
@@ -195,7 +202,7 @@ async function buildOne(browser, book) {
       const want = norm(t.text);
       let i = at;
       while (i < marks.length && !norm(marks[i][0]).endsWith(want)) i++;
-      if (i >= marks.length) throw new Error(`${book.id}: no bookmark for "${t.text}"`);
+      if (i >= marks.length) throw new Error(`${book.id}: no bookmark for "${t.text}" (bookmarks from ${at}: ${JSON.stringify(marks.slice(Math.max(0, at - 3), at + 6).map((m) => m[0]))})`);
       nums.push(marks[i][1]);
       at = i + 1;
     }
