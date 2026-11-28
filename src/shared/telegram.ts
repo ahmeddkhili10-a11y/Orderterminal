@@ -144,7 +144,7 @@ export async function tgSendLong(token: string, chatId: string, html: string, fe
 }
 
 /** PNG with an HTML caption (captions are limited to 1024 characters). */
-export async function tgSendPhoto(token: string, chatId: string, png: Uint8Array, captionHtml: string, fetchImpl: FetchLike = fetch) {
+export async function tgSendPhoto(token: string, chatId: string, png: Uint8Array, captionHtml: string, fetchImpl: FetchLike = fetch, keyboard?: TgButton[][]) {
   checkToken(token);
   if (!chatId) throw new Error('No chat id yet — use “Detect chat” first');
   const post = async (html: boolean) => {
@@ -153,6 +153,7 @@ export async function tgSendPhoto(token: string, chatId: string, png: Uint8Array
     const plain = tgPlain(captionHtml);
     form.append('caption', html ? captionHtml : plain.length > 1024 ? `${plain.slice(0, 1020)}…` : plain);
     if (html) form.append('parse_mode', 'HTML');
+    if (keyboard?.length) form.append('reply_markup', JSON.stringify({ inline_keyboard: keyboard }));
     form.append('photo', new Blob([png as BlobPart], { type: 'image/png' }), 'chart.png');
     const res = await fetchImpl(`https://api.telegram.org/bot${token}/sendPhoto`, { method: 'POST', body: form });
     const j = await res.json();
@@ -177,6 +178,7 @@ export const HELP_TEXT = [
   '/resume — take new trades again',
   '/stop — close everything and stop <i>(asks first)</i>',
   '/startswarm — start the crypto swarm <i>(asks first)</i>',
+  '/journal — your P&amp;L, win rate and trades as a picture, with buttons for the period, paper or live, and older trades (also /pnl)',
   '',
   '<b>🔬 The edge finder</b>',
   '/stars — proven strategies over 200 % a year, to deploy',
@@ -194,6 +196,34 @@ export const HELP_TEXT = [
 export type TgButton = { text: string; callback_data: string };
 
 /** a message with buttons under it; returns its message id */
+/**
+ * A photo message redrawn in place: its picture, caption and buttons replaced (editMessageMedia).
+ * "Not modified" (the same picture again) is not an error.
+ */
+export async function tgEditPhoto(token: string, chatId: string, messageId: number, png: Uint8Array, captionHtml: string, keyboard: TgButton[][] = [], fetchImpl: FetchLike = fetch) {
+  checkToken(token);
+  const post = async (html: boolean) => {
+    const form = new FormData();
+    form.append('chat_id', chatId);
+    form.append('message_id', String(messageId));
+    const plain = tgPlain(captionHtml);
+    const caption = html ? captionHtml : plain.length > 1024 ? `${plain.slice(0, 1020)}…` : plain;
+    form.append('media', JSON.stringify({ type: 'photo', media: 'attach://card', caption, ...(html ? { parse_mode: 'HTML' } : {}) }));
+    form.append('card', new Blob([png as BlobPart], { type: 'image/png' }), 'card.png');
+    form.append('reply_markup', JSON.stringify({ inline_keyboard: keyboard }));
+    const res = await fetchImpl(`https://api.telegram.org/bot${token}/editMessageMedia`, { method: 'POST', body: form });
+    const j = await res.json();
+    if (!j.ok && !/not modified/i.test(String(j.description))) throw new Error(j.description ?? 'Telegram editMessageMedia failed');
+  };
+  const html = captionHtml.length <= 1024 && !tgHtmlProblem(captionHtml);
+  try {
+    await post(html);
+  } catch (e) {
+    if (!html || !isParseError(e)) throw e;
+    await post(false);
+  }
+}
+
 export async function tgSendKeyboard(token: string, chatId: string, html: string, keyboard: TgButton[][], fetchImpl?: FetchLike): Promise<number> {
   if (!chatId) throw new Error('No chat id yet — use “Detect chat” first');
   const send = (text: string, html: boolean) =>
@@ -212,10 +242,20 @@ export async function tgSendKeyboard(token: string, chatId: string, html: string
 export interface TelegramHandlers {
   /** answer /price, /status, /wallet (the Telegram panel's tick-box); /teams and buttons are always answered */
   answerBasics?: () => boolean;
-  /** a command the app answers itself (e.g. /teams): a reply, with buttons if any, or null */
-  command?: (cmd: string) => Promise<{ html: string; keyboard?: TgButton[][] }[] | null>;
-  /** a button was tapped: the reply to send, or null */
-  callback?: (data: string) => Promise<string | null>;
+  /** a command the app answers itself (e.g. /teams): a reply, with buttons and a picture if any, or null */
+  command?: (cmd: string) => Promise<TgReply[] | null>;
+  /**
+   * a button was tapped: the reply to send (its buttons are then removed: they work once), or a
+   * reply that redraws the tapped message in place and keeps its buttons (the journal's), or null
+   */
+  callback?: (data: string) => Promise<string | (TgReply & { edit: true }) | null>;
+}
+
+/** an answer: text (HTML), optional buttons, and an optional picture (the text is then its caption) */
+export interface TgReply {
+  html: string;
+  keyboard?: TgButton[][];
+  photo?: Uint8Array;
 }
 
 /**
@@ -244,11 +284,27 @@ export class TelegramCommands {
       const q = u.callback_query;
       if (q) {
         if (String(q.message?.chat?.id) !== this.chatId || !this.handlers.callback) continue;
-        let reply: string | null = null;
+        let reply: string | (TgReply & { edit: true }) | null = null;
         try {
           reply = await this.handlers.callback(String(q.data ?? ''));
         } catch (e) {
           reply = `⚠️ ${escapeHtml(String((e as Error)?.message ?? e))}`;
+        }
+        // a view that redraws itself in place (the journal): its buttons stay, the message is replaced
+        if (reply && typeof reply === 'object') {
+          await tgApi(this.token, 'answerCallbackQuery', { callback_query_id: q.id, text: '' }, this.fetchImpl).catch(() => undefined);
+          const id = q.message?.message_id;
+          try {
+            if (id && reply.photo) await tgEditPhoto(this.token, this.chatId, id, reply.photo, reply.html, reply.keyboard ?? [], this.fetchImpl);
+            else if (id) await tgApi(this.token, 'editMessageText', { chat_id: this.chatId, message_id: id, text: reply.html, parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: { inline_keyboard: reply.keyboard ?? [] } }, this.fetchImpl);
+          } catch (e) {
+            // the message could not be redrawn (too old, deleted): send the view as a new message instead
+            if (reply.photo) await tgSendPhoto(this.token, this.chatId, reply.photo, reply.html, this.fetchImpl, reply.keyboard);
+            else await tgSendKeyboard(this.token, this.chatId, reply.html, reply.keyboard ?? [], this.fetchImpl);
+            this.onError(e);
+          }
+          replies.push(reply.html);
+          continue;
         }
         await tgApi(this.token, 'answerCallbackQuery', { callback_query_id: q.id, text: reply ? 'Done' : '' }, this.fetchImpl).catch(() => undefined);
         // the buttons go once used: a second tap cannot deploy twice
@@ -262,10 +318,11 @@ export class TelegramCommands {
       const msg = u.message;
       if (!msg?.text || String(msg.chat?.id) !== this.chatId) continue;
       const cmd = msg.text.trim().split(/[\s@]/)[0].toLowerCase();
-      const own: { html: string; keyboard?: TgButton[][] }[] | null = this.handlers.command ? await this.handlers.command(cmd).catch((e) => [{ html: `⚠️ ${escapeHtml(String((e as Error)?.message ?? e))}` }]) : null;
+      const own: TgReply[] | null = this.handlers.command ? await this.handlers.command(cmd).catch((e) => [{ html: `⚠️ ${escapeHtml(String((e as Error)?.message ?? e))}` }]) : null;
       if (own) {
         for (const r of own) {
-          if (r.keyboard?.length) await tgSendKeyboard(this.token, this.chatId, r.html, r.keyboard, this.fetchImpl);
+          if (r.photo) await tgSendPhoto(this.token, this.chatId, r.photo, r.html, this.fetchImpl, r.keyboard);
+          else if (r.keyboard?.length) await tgSendKeyboard(this.token, this.chatId, r.html, r.keyboard, this.fetchImpl);
           else await tgSend(this.token, this.chatId, r.html, this.fetchImpl);
           replies.push(r.html);
         }

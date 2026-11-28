@@ -220,6 +220,7 @@ contextBridge.exposeInMainWorld('novus', {
     taxYears: () => call('journal:taxYears'),
     exportCsv: () => call('journal:export'),
     tax: (year) => call('journal:tax', year),
+    card: (data) => call('journal:card', data),
   },
   backup: {
     create: (password, storage) => call('backup:create', password, storage),

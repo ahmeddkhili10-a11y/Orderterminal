@@ -98,6 +98,17 @@ try {
   expect(true, 'a note is written on the trade and kept');
   await page.screenshot({ path: `${OUT}desktop-journal.png` });
 
+  step('/journal on Telegram: the journal as a picture, drawn by the desktop process');
+  const card = await page.evaluate(() => window.novus.journal.card('jn:all:both:0'));
+  const png = Buffer.from(card.png ?? '', 'base64');
+  const w = png.length > 24 ? png.readUInt32BE(16) : 0;
+  const h = png.length > 24 ? png.readUInt32BE(20) : 0;
+  writeFileSync(`${OUT}telegram-journal.png`, png);
+  expect(w === 1080 && h === 1440 && png.length > 40_000, `the /journal card is drawn off screen: ${w}×${h}, ${Math.round(png.length / 1024)} KB`);
+  expect(/Trading journal<\/b> · Live \+ paper · All time/.test(card.caption) && /Luno lane/.test(card.caption) && /win rate/.test(card.caption), `its caption sums it up (${card.caption.replace(/\n/g, ' | ').slice(0, 200)})`);
+  const page2 = await page.evaluate(() => window.novus.journal.card('jn:all:both:1'));
+  expect(/Trades 7–/.test(page2.caption), `the "Older" button's page (${page2.caption.split('\n').pop()})`);
+
   step('exports: the journal and the tax year in rands');
   const csvPath = join(userData, 'journal.csv');
   const taxPath = join(userData, 'tax.csv');

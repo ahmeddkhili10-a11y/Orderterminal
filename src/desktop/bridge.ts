@@ -891,6 +891,8 @@ export interface NovusApi {
     taxYears(): Promise<number[]>;
     exportCsv(): Promise<string | null>;
     tax(year: number): Promise<{ path: string; trades: number; totals: { gainsZar: number; lossesZar: number; feesZar: number; netZar: number }; missingRates: number; fxError: string } | null>;
+    /** the /journal picture (PNG, base64) and its caption, for a state of its buttons ("jn:7d:live:0") */
+    card?(state?: string): Promise<{ caption: string; png: string | null }>;
   };
   backup: {
     create(password: string, storage: Record<string, string>): Promise<{ path: string; summary: { keys: number; trades: number; strategies: number; settings: number } } | null>;

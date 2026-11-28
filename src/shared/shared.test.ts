@@ -126,6 +126,59 @@ describe('Telegram buttons and the app’s own commands', () => {
   });
 });
 
+describe('Telegram views that redraw themselves (the journal)', () => {
+  /** a fake Bot API that also reads multipart (photo) requests */
+  function api(fail: Record<string, string> = {}) {
+    const calls: { method: string; body: Record<string, any> }[] = [];
+    const fetchImpl = vi.fn(async (url: string, init: any) => {
+      const method = url.split('/').pop()!;
+      const body: Record<string, any> = {};
+      if (init.body instanceof FormData) for (const [k, v] of init.body.entries()) body[k] = typeof v === 'string' ? v : '(file)';
+      else Object.assign(body, JSON.parse(init.body));
+      calls.push({ method, body });
+      return { json: async () => (fail[method] ? { ok: false, description: fail[method] } : { ok: true, result: { message_id: 9 } }) } as Response;
+    });
+    return { calls, fetchImpl: fetchImpl as unknown as typeof fetch };
+  }
+  const kb = [[{ text: '7 days', callback_data: 'jn:7d:live:0' }]];
+  const png = new Uint8Array([137, 80, 78, 71]);
+
+  it('/journal is answered with a picture, its caption and its buttons', async () => {
+    const { calls, fetchImpl } = api();
+    const bot = new TelegramCommands(TOKEN, '42', () => ({ price: 'p', status: 's' }), fetchImpl, () => undefined, {
+      command: async (cmd) => (cmd === '/journal' ? [{ html: '📒 <b>Trading journal</b>', keyboard: kb, photo: png }] : null),
+    });
+    expect(await bot.handle([{ update_id: 1, message: { chat: { id: 42 }, text: '/journal' } }])).toEqual(['📒 <b>Trading journal</b>']);
+    expect(calls.map((c) => c.method)).toEqual(['sendPhoto']);
+    expect(calls[0].body).toMatchObject({ chat_id: '42', caption: '📒 <b>Trading journal</b>', parse_mode: 'HTML', photo: '(file)' });
+    expect(JSON.parse(calls[0].body.reply_markup)).toEqual({ inline_keyboard: kb });
+  });
+
+  it('a tapped journal button redraws the same message in place and keeps the buttons', async () => {
+    const { calls, fetchImpl } = api();
+    const bot = new TelegramCommands(TOKEN, '42', () => ({ price: 'p', status: 's' }), fetchImpl, () => undefined, {
+      callback: async (d) => ({ html: `view ${d}`, keyboard: kb, photo: png, edit: true as const }),
+    });
+    await bot.handle([{ update_id: 1, callback_query: { id: 'q', data: 'jn:7d:live:0', message: { message_id: 5, chat: { id: 42 } } } }]);
+    expect(calls.map((c) => c.method)).toEqual(['answerCallbackQuery', 'editMessageMedia']);
+    const media = JSON.parse(calls[1].body.media);
+    expect(media).toMatchObject({ type: 'photo', media: 'attach://card', caption: 'view jn:7d:live:0', parse_mode: 'HTML' });
+    expect(calls[1].body.message_id).toBe('5');
+    expect(JSON.parse(calls[1].body.reply_markup)).toEqual({ inline_keyboard: kb });
+  });
+
+  it('a message too old to redraw: the view arrives as a new message instead', async () => {
+    const { calls, fetchImpl } = api({ editMessageMedia: 'Bad Request: message can not be edited' });
+    const errors: unknown[] = [];
+    const bot = new TelegramCommands(TOKEN, '42', () => ({ price: 'p', status: 's' }), fetchImpl, (e) => errors.push(e), {
+      callback: async () => ({ html: 'view', keyboard: kb, photo: png, edit: true as const }),
+    });
+    await bot.handle([{ update_id: 1, callback_query: { id: 'q', data: 'jn:7d:live:0', message: { message_id: 5, chat: { id: 42 } } } }]);
+    expect(calls.map((c) => c.method)).toEqual(['answerCallbackQuery', 'editMessageMedia', 'sendPhoto']);
+    expect(errors).toHaveLength(1);
+  });
+});
+
 describe('Solana activity', () => {
   it('maps signatures to activity rows', async () => {
     const fetchImpl = (async () => ({

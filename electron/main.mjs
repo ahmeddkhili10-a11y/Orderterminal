@@ -25,6 +25,8 @@ import { parseSearch, searchUrl } from '../src/shared/xapi.ts';
 import { AttemptGate, isLedgerRecord, ledgerMatches, makeLedger, PUBLIC_CHANNELS } from '../src/shared/ledger.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import { fromBot, fromSwarm, TradeJournal } from './care/journal.mjs';
+import { jnState, journalView } from './care/journalCard.mjs';
+import { renderCardPng } from './care/journalShot.mjs';
 import { Care } from './care/care.mjs';
 import { Approvals } from './care/approve.mjs';
 import { Probation } from './care/probation.mjs';
@@ -261,6 +263,23 @@ let screens = null;
 let services = null;
 /** every finished trade, kept for good (care/journal.mjs) */
 let journal = null;
+
+/**
+ * /journal: the trade journal as a picture, with buttons that redraw it (care/journalCard.mjs). Live
+ * trades when there are any, paper otherwise; the last 30 days. If the picture cannot be drawn, the
+ * words still go.
+ */
+async function journalReply(data = null) {
+  const hasLive = journal.list({ mode: 'live', limit: 1 }).length > 0;
+  const state = jnState(data ?? `jn:30d:${hasLive ? 'live' : 'paper'}:0`, hasLive ? 'live' : 'paper');
+  const v = journalView(journal.list({ limit: 20_000 }), state);
+  try {
+    return { html: v.caption, keyboard: v.keyboard, photo: await renderCardPng(v.image, v.width, v.height) };
+  } catch (err) {
+    log('warn', `journal card: ${err?.message ?? err}`);
+    return { html: v.caption, keyboard: v.keyboard };
+  }
+}
 /** Novus Ordo looking after itself while you are away (care/care.mjs) */
 let care = null;
 /** how the main window is doing, for the "still alive" checks */
@@ -1409,8 +1428,8 @@ Trades are signed here without asking you each time. Most meme coins go to zero 
     commandsFor = sig;
     commands = new TelegramCommands(s.fields.token, chat, () => ({ ...tgStatus, wallet: walletReply() }), fetch, (e) => console.warn('telegram', e?.message ?? e), {
       answerBasics: () => basicsOn,
-      command: async (cmd) => (cmd === '/teams' ? approvals.pool() : cmd === '/stars' ? approvals.starPool() : remote.command(cmd)),
-      callback: (data) => (String(data).startsWith('rc:') ? remote.tap(data) : String(data).startsWith('pb:') ? probation.tap(data) : String(data).startsWith('rt:') ? retuner.tap(data) : approvals.tap(data)),
+      command: async (cmd) => (cmd === '/journal' || cmd === '/pnl' || cmd === '/trades' ? [await journalReply()] : cmd === '/teams' ? approvals.pool() : cmd === '/stars' ? approvals.starPool() : remote.command(cmd)),
+      callback: async (data) => (String(data).startsWith('jn:') ? { ...(await journalReply(data)), edit: true } : String(data).startsWith('rc:') ? remote.tap(data) : String(data).startsWith('pb:') ? probation.tap(data) : String(data).startsWith('rt:') ? retuner.tap(data) : approvals.tap(data)),
     });
     void commands.run();
   };
@@ -1489,6 +1508,11 @@ Trades are signed here without asking you each time. Most meme coins go to zero 
   // ---- the trade journal and the tax export ----
   handle('journal:list', (_e, q) => journal.list({ ...(q ?? {}), limit: Math.min(5000, Number(q?.limit) || 2000) }));
   handle('journal:note', (_e, id, note) => journal.setNote(id, note));
+  // the /journal picture (the phone's view of the journal), for the screen and for tests
+  handle('journal:card', async (_e, data) => {
+    const r = await journalReply(typeof data === 'string' ? data : null);
+    return { caption: r.html, png: r.photo ? Buffer.from(r.photo).toString('base64') : null };
+  });
   handle('journal:taxYears', () => {
     const rows = journal.list({ mode: 'live', limit: 1e6 });
     const ys = new Set(rows.map((r) => taxYearOf(r.closed)));
