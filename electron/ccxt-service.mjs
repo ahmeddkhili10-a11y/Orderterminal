@@ -820,6 +820,27 @@ export class CcxtService {
     }
   }
 
+  /**
+   * The account's own fills in a symbol since a moment: the exchange's record of prices, sizes,
+   * fees and realised profit (read-only). null when the venue cannot list them.
+   */
+  async myFills(secretId, symbol, since) {
+    const ex = this.privateExchange(secretId);
+    await ex.loadMarkets();
+    if (!ex.has.fetchMyTrades) return null;
+    const ts = await ex.fetchMyTrades(symbol, since, 500);
+    return ts.map((t) => ({
+      id: t.id ?? null,
+      order: t.order ?? null,
+      time: t.timestamp ?? 0,
+      side: t.side,
+      price: t.price,
+      amount: t.amount,
+      fee: Number.isFinite(t.fee?.cost) ? { cost: t.fee.cost, currency: t.fee.currency ?? null } : null,
+      closedPnl: Number.isFinite(Number(t.info?.closedPnl)) ? Number(t.info.closedPnl) : null,
+    }));
+  }
+
   /** Open contracts in a symbol (optionally one side); null when the venue can't say. */
   async positionContracts(exOrSecret, symbol, side) {
     const ex = typeof exOrSecret === 'string' ? this.privateExchange(exOrSecret) : exOrSecret;

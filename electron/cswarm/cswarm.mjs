@@ -23,6 +23,7 @@ import { AGENT_NAME, CCOUNCIL_DEFAULTS, councilR, dirOf, features, MARK, oddsR, 
 import { newBook, recordClose, RISK_DEFAULTS, riskGate, shiftBook, sizeTrade, updateBook } from './risk.mjs';
 import { atrOf, dailyTrendOf, manageTrend, Shadow, TREND_AGENT_DEFAULTS, trendCandidate } from './agents.mjs';
 import { entryStyle, MicroWatch, microVote } from './micro.mjs';
+import { settleEntry, settleTrade } from './settle.mjs';
 import { liveDirection, liveMarket, liveSignal, manageLab, specNeeds } from '../../src/lab/live.ts';
 import { alignFunding, spliceCandles } from '../lab/lab.mjs';
 
@@ -215,6 +216,52 @@ export class CryptoSwarm {
     return true;
   }
 
+  /** the account's fills in the position's market since a little before it opened, or null */
+  async fillsFor(pos) {
+    if (typeof this.ccxt.myFills !== 'function') return null;
+    return this.ccxt.myFills(this.secretId, pos.symbol, Math.max(0, (pos.openedAt ?? this.now()) - 5 * MIN)).catch(() => null);
+  }
+
+  /** a live trade's settlement from the exchange (its fills may take a moment to appear): or null */
+  async settleLive(pos) {
+    try {
+      for (let i = 0; i < 3; i++) {
+        const fills = await this.fillsFor(pos);
+        if (!fills) return null;
+        const s = settleTrade(pos, fills);
+        if (s) return s;
+        if (i < 2) await this.sleep(1200);
+      }
+    } catch (err) {
+      this.logFn('warn', `settlement: ${err?.message ?? err}`);
+    }
+    return null;
+  }
+
+  /** a live entry's real average price and fee, once its fills are on the exchange's record */
+  async syncEntry(pos) {
+    try {
+      await this.sleep(1500);
+      if (pos.closedAt || pos.closing) return;
+      const fills = await this.fillsFor(pos);
+      const s = fills && settleEntry(pos, fills);
+      if (!s || pos.closedAt) return;
+      const was = pos.entry;
+      pos.entry = s.entry;
+      pos.notional = s.entry * pos.qty;
+      pos.risk = Math.abs(s.entry - pos.stop) || pos.risk;
+      pos.riskUsd = pos.risk * pos.qty;
+      this.liveFlow = (this.liveFlow ?? 0) + (pos.fees ?? 0) - s.fees;
+      pos.fees = s.fees;
+      pos.feeReal = s.feesReal;
+      pos.fillsReal = true;
+      if (Math.abs(was - s.entry) / s.entry > 1e-6) this.say('risk', `${pos.coin}: entry confirmed by Hyperliquid at ${tidy(s.entry)} (fee ${usd(s.fees)})`, 'info');
+      this.persist();
+    } catch (err) {
+      this.logFn('warn', `entry check: ${err?.message ?? err}`);
+    }
+  }
+
   /**
    * Live: the swarm's own record of its open positions against the exchange's (Hyperliquid's), coin
    * by coin and side by side. A position closed on the exchange (its stop, or by hand), one opened
@@ -245,6 +292,20 @@ export class CryptoSwarm {
         const rec = mine.filter((p) => p.coin === coin && (p.side === 'buy') === (side === 'long')).reduce((a, p) => a + Math.abs(p.amount ?? p.qty ?? 0), 0);
         if (Math.abs(rec - got) <= Math.max(1e-9, Math.max(rec, got) * 0.02)) continue;
         const SIDE = side.toUpperCase();
+        // the exchange shows none, and its own fills show the closing trade: the swarm's record follows the exchange
+        if (got === 0) {
+          const gone = mine.filter((p) => p.coin === coin && (p.side === 'buy') === (side === 'long'));
+          let adopted = 0;
+          for (const p of gone) {
+            const fills = await this.fillsFor(p);
+            if (fills && settleTrade(p, fills)) {
+              p.goneOnExchange = true;
+              await this.close(p, 'closed on the exchange');
+              if (p.closedAt) adopted++;
+            }
+          }
+          if (adopted === gone.length) continue;
+        }
         const n = (x) => tidy(x);
         const text =
           got === 0
@@ -835,6 +896,7 @@ export class CryptoSwarm {
     let r;
     try {
       r = await this.ccxt.placeOrder(this.secretId, { symbol: pos.symbol, side: pos.side, type: 'limit', sizeMode: 'base', size: pos.qty, price: plan.price, postOnly: true });
+      (pos.entryOrderIds ??= []).push(r.id);
     } catch (err) {
       return { filled: 0, amount: 0, avg: plan.price, note: `resting order refused (${err?.message ?? err})` };
     }
@@ -869,6 +931,7 @@ export class CryptoSwarm {
     let how = plan.why;
     const market = async (size) => {
       const r = await this.ccxt.placeOrder(this.secretId, { symbol: pos.symbol, side: pos.side, type: 'market', sizeMode: 'base', size });
+      (pos.entryOrderIds ??= []).push(r.id);
       const got = r.baseQty ?? size;
       qty += got;
       amount += r.amount ?? got;
@@ -913,6 +976,8 @@ export class CryptoSwarm {
     pos.feeReal = real;
     if (how) pos.entryHow = how;
     this.liveFlow = (this.liveFlow ?? 0) - pos.fees;
+    // a moment later: the real entry price and fee, from the exchange's own fills
+    void this.syncEntry(pos);
     // the exchange-side disaster stop, half a risk unit beyond the swarm's own stop
     pos.stopTrigger = pos.stop - dir * 0.5 * pos.risk;
     try {
@@ -954,9 +1019,18 @@ export class CryptoSwarm {
     pos.askExit = exit;
     let exitFeeReal = null;
     try {
-      if (pos.mode === 'live') {
+      if (pos.mode === 'live' && pos.goneOnExchange) {
+        // closed on Hyperliquid already (its stop, or by hand), proven by its fills: nothing to send.
+        // A stop still resting there has nothing left to protect: it is cancelled, quietly if already gone.
+        if (pos.stopOrderId) {
+          (pos.exitOrderIds ??= []).push(pos.stopOrderId);
+          await this.ccxt.cancelOrder(this.secretId, pos.stopOrderId, pos.symbol).catch(() => {});
+          pos.stopOrderId = null;
+        }
+      } else if (pos.mode === 'live') {
         try {
           const r = await this.ccxt.placeOrder(this.secretId, { symbol: pos.symbol, side: dir > 0 ? 'sell' : 'buy', type: 'market', sizeMode: 'contracts', size: pos.amount, reduceOnly: true });
+          (pos.exitOrderIds ??= []).push(r.id);
           exit = r.price ?? exit;
           if (!(r.average > 0)) pos.fillsReal = false;
           if (r.fee && isUsdish(r.fee.currency) && pos.feeReal) exitFeeReal = r.fee.cost;
@@ -968,6 +1042,7 @@ export class CryptoSwarm {
           reason = 'exchange stop';
           // the exchange's stop filled it at a price this side never saw: not a measurable fill
           pos.fillsReal = false;
+          if (pos.stopOrderId) (pos.exitOrderIds ??= []).push(pos.stopOrderId);
           pos.stopOrderId = null;
         }
         if (pos.stopOrderId) await this.ccxt.cancelOrder(this.secretId, pos.stopOrderId, pos.symbol).catch((err) => this.say('risk', `${pos.coin}: could not cancel the exchange stop: ${err?.message ?? err}`, 'warn'));
@@ -978,10 +1053,27 @@ export class CryptoSwarm {
       this.say('risk', `${pos.coin}: EXIT FAILED — ${err?.message ?? err}. Check the position on Hyperliquid.`, 'error');
       return;
     }
-    const gross = (exit - pos.entry) * pos.qty * dir;
-    const exitFee = exitFeeReal ?? (exit * pos.qty * c.feeBps) / 1e4;
-    if (exitFeeReal === null) pos.feeReal = false;
-    pos.fees += exitFee;
+    // live: the money is what the exchange says happened (its fills), when they can be matched
+    const s = pos.mode === 'live' ? await this.settleLive(pos) : null;
+    let gross;
+    let exitFee;
+    if (s) {
+      exitFee = s.fees - (pos.fees ?? 0);
+      pos.entry = s.entry;
+      exit = s.exit;
+      gross = s.gross;
+      pos.fees = s.fees;
+      pos.feeReal = s.feesReal;
+      pos.fillsReal = true;
+      pos.settled = 'exchange';
+      if (pos.goneOnExchange && s.closedAt) pos.closedOnExchangeAt = s.closedAt;
+    } else {
+      gross = (exit - pos.entry) * pos.qty * dir;
+      exitFee = exitFeeReal ?? (exit * pos.qty * c.feeBps) / 1e4;
+      if (exitFeeReal === null) pos.feeReal = false;
+      pos.fees += exitFee;
+      if (pos.mode === 'live') pos.settled = 'estimated';
+    }
     pos.exit = exit;
     pos.pnl = gross - pos.fees;
     pos.r = pos.riskUsd > 0 ? pos.pnl / pos.riskUsd : 0;
@@ -1001,7 +1093,7 @@ export class CryptoSwarm {
         b.taken++;
         b.takenR += pos.r;
       });
-    this.say(pos.agent, `${pos.coin}: closed (${reason}) @ ${tidy(exit)} — ${pos.pnl >= 0 ? '+' : '−'}${usd(Math.abs(pos.pnl))} (${pos.r >= 0 ? '+' : ''}${pos.r.toFixed(2)}R)`, pos.pnl >= 0 ? 'win' : 'loss');
+    this.say(pos.agent, `${pos.coin}: closed (${reason}) @ ${tidy(exit)} — ${pos.pnl >= 0 ? '+' : '−'}${usd(Math.abs(pos.pnl))} (${pos.r >= 0 ? '+' : ''}${pos.r.toFixed(2)}R)${pos.settled === 'exchange' ? ' · from Hyperliquid’s own fills and fees' : pos.settled === 'estimated' ? ' · estimated (the exchange’s fills could not be matched)' : ''}`, pos.pnl >= 0 ? 'win' : 'loss');
     this.notify('result', pos);
     try {
       this.onClosed(pos);

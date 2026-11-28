@@ -295,6 +295,7 @@ In live mode, every position gets a **stop-market, reduce-only** order on the ex
 :::pitfall Live execution traps, all met for real
 - **Market orders without a price limit.** Hyperliquid fills market orders as aggressive limits. Entries are allowed at most 2 % from the price; closes and stops keep 5 %, so they always fill.
 - **Fees assumed rather than read.** Use the exchange's reported fee when it gives one (`feeReal`), and say which numbers were measured.
+- **The swarm's own arithmetic taken as the result.** An order's reply is not the trade. After every live entry and exit, read the account's fills back (`fetchMyTrades`) and settle the trade from them, matched by order id: the real average prices, the real fees, the real P&L (`settle.mjs`). When the fills cannot be matched, keep the estimate and say so.
 - **Contracts versus coins.** Some calls take contracts, some coins. Keep both (`qty` and `amount`) on the position.
 - **A clock out of step.** Signed requests carry a timestamp. A drifted Windows clock breaks every private call, so sign with the exchange's time (`electron/clock.mjs`).
 :::

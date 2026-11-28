@@ -217,6 +217,57 @@ describe('crypto swarm', () => {
     expect(pos.closedAt).toBeTruthy();
   });
 
+  it('live: the entry and the close are settled from Hyperliquid’s own fills — its prices, its fees, its P&L', async () => {
+    let now = Date.UTC(2026, 10, 5, 12);
+    const ex = fakeExchange(now, { live: true });
+    const fills = [];
+    const place = ex.ccxt.placeOrder;
+    ex.ccxt.placeOrder = vi.fn(async (id, req) => {
+      const r = await place(id, req);
+      // the exchange fills a little worse than the order said, and charges its own fee
+      if (req.type === 'market') fills.push({ id: `f${fills.length}`, order: r.id, time: now, side: req.side, price: req.reduceOnly ? 304.5 : 304.1, amount: req.size, fee: { cost: 0.0123, currency: 'USDC' }, closedPnl: null });
+      return r;
+    });
+    ex.ccxt.myFills = vi.fn(async () => fills);
+    sw = new CryptoSwarm({ ccxt: ex.ccxt, db: memDb(), now: () => now, sleep: async () => {} });
+    sw.setConfig({ coins: ['BTC'], agents: { auction: false, trend: true } });
+    sw.setMode('live', 'key1');
+    await sw.start();
+    ex.feed('BTC/USDC:USDC', 303.9, now);
+    await sw.slow();
+    await vi.waitFor(() => expect(sw.open()).toHaveLength(1));
+    const pos = sw.open()[0];
+    await vi.waitFor(() => expect(pos.entry).toBe(304.1));
+    expect(pos.fees).toBeCloseTo(0.0123, 6);
+    expect(pos.feeReal).toBe(true);
+    await sw.close(pos, 'test', 305);
+    expect(pos.settled).toBe('exchange');
+    expect(pos.exit).toBe(304.5);
+    expect(pos.fees).toBeCloseTo(0.0246, 6);
+    expect(pos.pnl).toBeCloseTo((304.5 - 304.1) * pos.qty - 0.0246, 6);
+    expect(sw.lines.some((l) => /from Hyperliquid’s own fills and fees/.test(l.text))).toBe(true);
+  });
+
+  it('live: when the exchange’s fills cannot be read, the close still completes on the swarm’s estimates, said as such', async () => {
+    let now = Date.UTC(2026, 10, 5, 12);
+    const ex = fakeExchange(now, { live: true });
+    ex.ccxt.myFills = vi.fn(async () => {
+      throw new Error('timeout');
+    });
+    sw = new CryptoSwarm({ ccxt: ex.ccxt, db: memDb(), now: () => now, sleep: async () => {} });
+    sw.setConfig({ coins: ['BTC'], agents: { auction: false, trend: true } });
+    sw.setMode('live', 'key1');
+    await sw.start();
+    ex.feed('BTC/USDC:USDC', 303.9, now);
+    await sw.slow();
+    await vi.waitFor(() => expect(sw.open()).toHaveLength(1));
+    const pos = sw.open()[0];
+    await sw.close(pos, 'test', 305);
+    expect(pos.closedAt).toBeTruthy();
+    expect(pos.settled).toBe('estimated');
+    expect(pos.exit).toBe(303.9);
+  });
+
   it('an engine’s proposal goes through the council, and the engine manages the trade it was given', async () => {
     let now = Date.UTC(2026, 10, 5, 12);
     const ex = fakeExchange(now);
@@ -282,6 +333,36 @@ describe('live: the swarm’s record checked against the exchange', () => {
     sw.ccxt.positionContracts = vi.fn(async (_id, symbol, side) => (symbol.startsWith('BTC') && side === 'long' ? 0.5 : symbol.startsWith('SOL') && side === 'long' ? 4 : 0));
     expect(await sw.reconcileLive()).toEqual([]);
     expect(sw.lines.some((l) => /the swarm and Hyperliquid agree again/.test(l.text))).toBe(true);
+  });
+
+  it('closed on the exchange and its fills prove it: the record is closed to match, with the exchange’s prices and fees, and no order is sent', async () => {
+    sw = await setupLive({});
+    const p = { ...pos({ coin: 'SOL', side: 'buy', amount: 4 }), riskUsd: 40, fees: 0.1, entryOrderIds: ['e1'], stopOrderId: 's1' };
+    sw.positions.push(p);
+    sw.ccxt.myFills = vi.fn(async () => [
+      { id: 'a', order: 'e1', time: 1, side: 'buy', price: 100, amount: 4, fee: { cost: 0.12, currency: 'USDC' }, closedPnl: null },
+      { id: 'b', order: 's1', time: 5, side: 'sell', price: 91, amount: 4, fee: { cost: 0.11, currency: 'USDC' }, closedPnl: -36 },
+    ]);
+    expect(await sw.reconcileLive()).toEqual([]);
+    expect(sw.ccxt.placeOrder).not.toHaveBeenCalled();
+    expect(p.closedAt).toBeTruthy();
+    expect(p.reason).toBe('closed on the exchange');
+    expect(p.exit).toBe(91);
+    expect(p.fees).toBeCloseTo(0.23, 6);
+    expect(p.pnl).toBeCloseTo(-36.23, 6);
+    expect(p.settled).toBe('exchange');
+    expect(p.stopOrderId).toBeNull();
+  });
+
+  it('closed on the exchange but no fills prove it: only said, never closed by guesswork', async () => {
+    sw = await setupLive({});
+    const p = pos({ coin: 'SOL', side: 'buy', amount: 4 });
+    sw.positions.push(p);
+    sw.ccxt.myFills = vi.fn(async () => []);
+    const out = await sw.reconcileLive();
+    expect(out.map((m) => m.text).join()).toMatch(/Hyperliquid shows none/);
+    expect(p.closedAt).toBeFalsy();
+    expect(sw.ccxt.placeOrder).not.toHaveBeenCalled();
   });
 
   it('not while an order is on its way (the two differ for a moment by design)', async () => {

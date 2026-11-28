@@ -154,7 +154,7 @@ Book 05's monthly checklist: rotate keys, review authorised API wallets, back up
 :::
 
 :::incident The app is down and a position is open
-Positions in live mode carry an **exchange-side stop**, so the worst case is bounded even with the app closed. Open Hyperliquid's website to see the position and its stop order. Then start the terminal: the swarm restores the positions it recorded and manages them again. In live mode it also checks its record against Hyperliquid's positions at start and every 15 minutes, and tells you, in the feed and on your phone, about any position closed on the exchange, any it has no record of, or any size that differs. It never closes or opens anything because of a difference: you decide, on the exchange.
+Positions in live mode carry an **exchange-side stop**, so the worst case is bounded even with the app closed. Open Hyperliquid's website to see the position and its stop order. Then start the terminal: the swarm restores the positions it recorded and manages them again. In live mode it also checks its record against Hyperliquid's positions at start and every 15 minutes, and tells you, in the feed and on your phone, about any position closed on the exchange, any it has no record of, or any size that differs. It never sends an order because of a difference. One case it puts right by itself: when Hyperliquid's own trade history proves a position was already closed there (its stop filled, or you closed it by hand), the swarm closes its *record* to match, at the exchange's real prices and fees. Everything else, you decide, on the exchange.
 :::
 
 :::incident A strategy is losing fast
