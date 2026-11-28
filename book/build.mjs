@@ -136,7 +136,7 @@ function page(book, body, toc) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${esc(book.title)} — ${esc(BUNDLE.title)}</title>
 <style>:root{--acc:${book.accent}}${css}</style></head><body>
 <section class="front">
-  <div class="kicker">${BUNDLE.brand} · Book ${book.n} of ${BOOKS.length - 1}</div>
+  <div class="kicker">${BUNDLE.brand} · Book ${book.n} · ${BOOKS.length} books in the bundle</div>
   <h1 class="ftitle">${esc(book.title)}</h1>
   <p class="fsub">${esc(book.sub)}</p>
   <p class="fbundle">Part of <b>${esc(BUNDLE.title)}</b> — ${esc(BUNDLE.tagline)}</p>
@@ -171,7 +171,7 @@ export function coverInner(book, img) {
 <div class="modes">${book.chips.map((c) => `<span>${esc(c)}</span>`).join('')}</div>
 <div class="struct">${esc(book.structure)}</div>
 <div class="by"><div class="l">Constructed by</div><img class="n" src="${img('cover-name.png')}"/></div>
-<div class="foot"><span>${esc(BUNDLE.edition)}</span><span>${book.n === '00' ? 'Read first' : `${BOOKS.length - 1} books · 1 bundle`}</span></div>`;
+<div class="foot"><span>${esc(BUNDLE.edition)}</span><span>${book.n === '00' ? 'Read first' : `${BOOKS.length} books · 1 bundle`}</span></div>`;
 }
 
 const footer = (book) => `<div style="width:100%;font-family:Inter,sans-serif;font-size:7.4pt;color:#7a838e;padding:0 17mm;display:flex;justify-content:space-between;-webkit-print-color-adjust:exact">
