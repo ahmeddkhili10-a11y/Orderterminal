@@ -1,7 +1,7 @@
 # Build Your Own Crypto Trading Terminal
 ## The Art of Coding a Laudable Algorithm — the complete engineering bundle
 
-**10 books · 219 pages · real code · by Quincy Gininda**
+**10 books · 221 pages · real code · by Quincy Gininda**
 
 ---
 
@@ -37,7 +37,7 @@ That is what these books teach you to build.
 - **The quant lab** — a backtester that cannot cheat, and the statistics that separate an edge from luck: the deflated Sharpe ratio, random-entry nulls, false-discovery control.
 - **The edge finder** — a strategy farm that breeds thousands of candidates, runs each through a ten-step gauntlet, and forward-tests the survivors, down to 1- and 5-minute scalping.
 - **The swarm** — proposers, a voting council, a learning decision forest, a compounding risk manager, maker-first entries and exchange-side stops on Hyperliquid.
-- **Command & control** — trade cards with charts on your phone, daily check-ins, instant warnings, /pause and /stop, and one-tap deployment of proven strategies.
+- **Command & control** — trade cards with charts on your phone, daily check-ins, instant warnings, /pause and /stop, one-tap deployment of proven strategies, and /journal: your P&L, win rate and every trade as an interactive picture, right in Telegram.
 
 ---
 
@@ -51,7 +51,7 @@ That is what these books teach you to build.
 | 03 | **The Quant Lab** | A textbook: formulas, worked examples, exercises and answers |
 | 04 | **The Swarm** | A field manual: a spec sheet for every agent |
 | 05 | **Fortress** | A threat model, checklists and seven real incident reports |
-| 06 | **Command & Control** | A cookbook of 18 recipes |
+| 06 | **Command & Control** | A cookbook of 19 recipes |
 | 07 | **Ship It** | An engineering lab notebook of measured case files |
 | 08 | **The Operator's Playbook** | Going live safely: Q&A, workflows, emergencies, glossary |
 | 09 | **The Prompt Pack** | 3 one-shot master prompts + 23 follow-ups to build it with an AI coding assistant |
@@ -68,7 +68,7 @@ You do not need to be a professional developer — the Prompt Pack is written to
 
 ### What you get
 
-- **10 PDFs, 219 pages**, each with clickable contents and bookmarks
+- **10 PDFs, 221 pages**, each with clickable contents and bookmarks
 - **Real code excerpts** from the working terminal — exact, not paraphrased
 - **The Prompt Pack** as a copy-and-paste text file
 - **Free updates** to this edition

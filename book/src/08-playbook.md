@@ -79,7 +79,7 @@ Stay awake is on while the app is open (the ☀ button, or Ctrl + Alt + A). A cl
 :::
 
 :::qa "How do I see what the swarm is doing?"
-The Command Center (the live feed and the gauges), `/positions` on your phone, the three Telegram cards per trade, and the journal (JRNL) for every finished trade with its reasoning and costs.
+The Command Center (the live feed and the gauges), `/positions` on your phone, the three Telegram cards per trade, `/journal` on your phone (your P&L, win rate and trades as a picture, with buttons for the period, paper or live, and older trades), and the journal (JRNL) for every finished trade with its reasoning and costs.
 :::
 
 # Workflows
@@ -154,7 +154,7 @@ Book 05's monthly checklist: rotate keys, review authorised API wallets, back up
 :::
 
 :::incident The app is down and a position is open
-Positions in live mode carry an **exchange-side stop**, so the worst case is bounded even with the app closed. Open Hyperliquid's website to see the position and its stop order. Then start the terminal: the swarm restores the positions it recorded and manages them again. Check that they match what the exchange shows, and close any difference by hand on the exchange.
+Positions in live mode carry an **exchange-side stop**, so the worst case is bounded even with the app closed. Open Hyperliquid's website to see the position and its stop order. Then start the terminal: the swarm restores the positions it recorded and manages them again. In live mode it also checks its record against Hyperliquid's positions at start and every 15 minutes, and tells you, in the feed and on your phone, about any position closed on the exchange, any it has no record of, or any size that differs. It never closes or opens anything because of a difference: you decide, on the exchange.
 :::
 
 :::incident A strategy is losing fast

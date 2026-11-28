@@ -24,6 +24,7 @@
 | 16 | Did it arrive? | Delivery records on screen |
 | 17 | A quiet phone | Only what matters, once |
 | 18 | The journal and the tax export | Every trade, and a year's trades for the tax office |
+| 19 | The journal on your phone | /journal: your P&L and trades as an interactive picture |
 
 :::why The rule behind every recipe
 The phone is where you find out what your money is doing when you are not at the screen. So silence must always mean "all is well", never "the messages broke". Recipes 2, 11 and 16 exist for that rule alone.
@@ -109,6 +110,7 @@ The window already has the canvas and the chart code. Drawing in the desktop pro
 | Command | Does |
 |---|---|
 | `/positions` (`/pos`) | The account and every open trade: entry, now, profit or loss in $ and R, stop, target |
+| `/journal` (`/pnl`) | The trade journal as a picture: net P&L, win rate, equity curve, day by day, and a page of trades with their sizes, profits in green and losses in red. Buttons switch the period (today, 7 days, 30 days, all), paper or live, and page through older trades, redrawing the same message |
 | `/pause` | No new trades; open ones are still managed to their stops and targets |
 | `/resume` | New trades again |
 | `/stop` | Close everything at market and stop the swarm and the bots. **Asks first** |
@@ -270,6 +272,21 @@ The swarm keeps only its last few hundred positions. The **journal** keeps every
 
 **Note:** this is a record for you and your tax practitioner, not tax advice. Adapt the year boundaries, time zone and currency to where you live.
 :::
+
+# Recipe 19 · The journal on your phone
+
+:::recipe /journal: a dashboard in a chat
+**Problem:** "How am I doing?" deserves better than a wall of text on a phone.
+
+**Method:**
+1. **Pure numbers first.** A function turns journal rows into the statistics: net P&L, win rate, profit factor, average win and loss, average and largest position size, best and worst trade, deepest drawdown, the current streak, the equity curve, day-by-day results. Dollar trades and rand trades are kept apart.
+2. **A card as a static page.** The same function writes a self-contained HTML page (1080 × 1440): the net P&L in green or red, a win-rate ring, eight tiles, the equity curve (green above zero, red below), day-by-day bars, and six trades per page with a size bar each and the result in green or red.
+3. **Drawn off screen, in strips.** The desktop process loads the page into a hidden, script-free window and captures it. A window cannot be taller than the screen (a laptop's is often 768 or 1080 pixels), so the card is captured in 480-pixel strips and joined (raw bitmaps stacked, encoded once). Give the page's root a solid background, or each strip restarts the gradient.
+4. **Buttons that redraw.** The buttons carry the view's state in their data (`jn:7d:live:1`, well under 64 bytes). A tap answers with `editMessageMedia`: the same message gets a new picture, caption and buttons. Unlike Deploy buttons, these stay.
+5. **Fallbacks.** If the picture cannot be drawn, the caption still goes. If the message is too old to edit, the view arrives as a new message.
+:::
+
+@@code electron/care/journalShot.mjs | export async function renderCardPng( | 30
 
 ## Checklist: command and control is done when…
 
