@@ -136,6 +136,9 @@ describe('messages', () => {
     const p = problemsOf({ now, swarm, wanted: { swarm: true }, farm: { wanted: true, running: false }, screen: 'frozen', errors: [{ key: 'x', text: 'EXIT FAILED' }] });
     expect(p.map((x) => x.key)).toEqual(['feed:ETH', 'farm-down', 'screen', 'err:x']);
     expect(problemsOf({ now, swarm: { ...swarm, running: false }, wanted: { swarm: false } })).toEqual([]);
+    // live: where the swarm's record and the exchange differ, the phone is told at once, in the swarm's words
+    const mm = problemsOf({ now, swarm: { ...swarm, mismatch: [{ key: 'ETH:short', text: 'ETH: Hyperliquid shows an open SHORT of 2 that the swarm has no record of.' }] }, wanted: { swarm: true } });
+    expect(mm.find((x) => x.key === 'pos:ETH:short')).toMatchObject({ after: 0, text: '⚖️ ETH: Hyperliquid shows an open SHORT of 2 that the swarm has no record of.' });
     expect(problemsOf({ now, swarm: { ...swarm, running: false }, wanted: { swarm: true } })[0].key).toBe('swarm-stopped');
   });
   it('writes the daily message, the all-clear and the weekly report in plain words', () => {

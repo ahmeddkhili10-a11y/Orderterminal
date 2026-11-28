@@ -50,6 +50,7 @@ export function problemsOf(s) {
   if (sw?.running)
     for (const c of sw.coins ?? [])
       if (c.feed !== 'open') out.push({ key: `feed:${c.coin}`, after: 5 * 60_000, text: `No live prices for <b>${e(c.coin)}</b> (${e(c.feed ?? 'no feed')}${c.feedError ? `: ${e(String(c.feedError).slice(0, 120))}` : ''}). The swarm cannot trade it until the feed is back; it keeps reconnecting.` });
+  for (const m of sw?.mismatch ?? []) out.push({ key: `pos:${m.key}`, after: 0, text: `⚖️ ${e(m.text)}` });
   if (sw?.running && sw.book?.pausedUntil > s.now) out.push({ key: 'swarm-paused', after: 0, info: true, text: `The swarm's risk rules have <b>paused new trades until ${clock(sw.book.pausedUntil)}</b> (a daily loss limit or a losing streak). Open trades are still managed.` });
   const f = s.farm;
   if (f?.wanted && !f.running && !f.starting) out.push({ key: 'farm-down', after: 15 * 60_000, text: `The edge finder is <b>not running</b>${f.error ? ` (${e(String(f.error).slice(0, 140))})` : ''}. It restarts itself; if this stays, open FARM and press Start.` });

@@ -246,3 +246,48 @@ describe('crypto swarm', () => {
     expect(Object.keys(c.agents)).toEqual(['auction', 'trend', 'lab']);
   });
 });
+
+describe('live: the swarm’s record checked against the exchange', () => {
+  const setupLive = async (held) => {
+    const now = Date.UTC(2026, 10, 28, 12);
+    const ex = fakeExchange(now);
+    ex.ccxt.positionContracts = vi.fn(async (_id, symbol, side) => held[`${symbol.split('/')[0]}:${side}`] ?? 0);
+    const s = new CryptoSwarm({ ccxt: ex.ccxt, db: memDb(), now: () => now });
+    s.setConfig({ coins: ['BTC', 'ETH'], agents: { auction: false, trend: false, lab: false } });
+    s.mode = 'live';
+    s.secretId = 'k';
+    return s;
+  };
+  const pos = (o) => ({ id: o.coin, mode: 'live', coin: o.coin, symbol: `${o.coin}/USDC:USDC`, side: o.side, qty: o.amount, amount: o.amount, entry: 100, stop: 90, target: 120, openedAt: 1 });
+
+  it('they agree: nothing is said', async () => {
+    sw = await setupLive({ 'BTC:long': 0.5 });
+    sw.positions.push(pos({ coin: 'BTC', side: 'buy', amount: 0.5 }));
+    expect(await sw.reconcileLive()).toEqual([]);
+  });
+
+  it('closed on the exchange, unknown to the swarm, or a different size: each said in plain words, and nothing done about it', async () => {
+    sw = await setupLive({ 'ETH:short': 2, 'BTC:long': 0.3 });
+    sw.positions.push(pos({ coin: 'BTC', side: 'buy', amount: 0.5 }));
+    sw.positions.push(pos({ coin: 'SOL', side: 'buy', amount: 4 }));
+    const out = await sw.reconcileLive();
+    const said = out.map((m) => m.text).join('\n');
+    expect(said).toMatch(/BTC: the LONG is 0\.5 in the swarm's record but 0\.3 on Hyperliquid/);
+    expect(said).toMatch(/ETH: Hyperliquid shows an open SHORT of 2 that the swarm has no record of\. The swarm will not manage it/);
+    expect(said).toMatch(/SOL: the swarm's record has an open LONG \(4\), but Hyperliquid shows none/);
+    expect(sw.state().mismatch).toHaveLength(3);
+    expect(sw.ccxt.placeOrder).not.toHaveBeenCalled();
+    expect(sw.lines.filter((l) => l.kind === 'warn')).toHaveLength(3);
+    // put right on the exchange: the warning clears, once
+    sw.ccxt.positionContracts = vi.fn(async (_id, symbol, side) => (symbol.startsWith('BTC') && side === 'long' ? 0.5 : symbol.startsWith('SOL') && side === 'long' ? 4 : 0));
+    expect(await sw.reconcileLive()).toEqual([]);
+    expect(sw.lines.some((l) => /the swarm and Hyperliquid agree again/.test(l.text))).toBe(true);
+  });
+
+  it('not while an order is on its way (the two differ for a moment by design)', async () => {
+    sw = await setupLive({ 'BTC:long': 0.5 });
+    sw.inFlight = true;
+    expect(await sw.reconcileLive()).toEqual([]);
+    expect(sw.ccxt.positionContracts).not.toHaveBeenCalled();
+  });
+});

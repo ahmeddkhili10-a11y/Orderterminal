@@ -215,6 +215,54 @@ export class CryptoSwarm {
     return true;
   }
 
+  /**
+   * Live: the swarm's own record of its open positions against the exchange's (Hyperliquid's), coin
+   * by coin and side by side. A position closed on the exchange (its stop, or by hand), one opened
+   * there that the swarm does not know, or a different size: each is said in plain words, in the
+   * live feed and on the phone (care), until it is put right. It never closes or opens anything.
+   */
+  async reconcileLive() {
+    if (this.mode !== 'live' || !this.secretId) return [];
+    // not while an order is on its way: the two would differ for a moment by design
+    if (this.inFlight || [...this.coins.values()].some((cs) => cs.busy) || this.open('live').some((p) => p.closing)) return this.mismatch ?? [];
+    this.reconciledAt = this.now();
+    const c = this.cfg;
+    const mine = this.open('live');
+    const coins = [...new Set([...c.coins, ...mine.map((p) => p.coin)])];
+    const out = [];
+    for (const coin of coins) {
+      const symbol = symbolFor(coin, c.exchangeId);
+      const held = {};
+      try {
+        held.long = await this.ccxt.positionContracts(this.secretId, symbol, 'long');
+        held.short = await this.ccxt.positionContracts(this.secretId, symbol, 'short');
+      } catch {
+        continue;
+      }
+      for (const side of ['long', 'short']) {
+        const got = held[side];
+        if (got === null || got === undefined) continue;
+        const rec = mine.filter((p) => p.coin === coin && (p.side === 'buy') === (side === 'long')).reduce((a, p) => a + Math.abs(p.amount ?? p.qty ?? 0), 0);
+        if (Math.abs(rec - got) <= Math.max(1e-9, Math.max(rec, got) * 0.02)) continue;
+        const SIDE = side.toUpperCase();
+        const n = (x) => tidy(x);
+        const text =
+          got === 0
+            ? `${coin}: the swarm's record has an open ${SIDE} (${n(rec)}), but Hyperliquid shows none — it was probably closed on the exchange (its stop, or by hand). Check it on Hyperliquid.`
+            : rec === 0
+              ? `${coin}: Hyperliquid shows an open ${SIDE} of ${n(got)} that the swarm has no record of. The swarm will not manage it — close it on Hyperliquid, or keep it knowingly.`
+              : `${coin}: the ${SIDE} is ${n(rec)} in the swarm's record but ${n(got)} on Hyperliquid. Check it on Hyperliquid.`;
+        out.push({ key: `${coin}:${side}`, text });
+      }
+    }
+    const before = new Set((this.mismatch ?? []).map((m) => m.key));
+    for (const m of out) if (!before.has(m.key)) this.say('risk', m.text, 'warn');
+    if (before.size && !out.length) this.say('risk', 'Positions checked: the swarm and Hyperliquid agree again.', 'info');
+    this.mismatch = out;
+    this.pushState(true);
+    return out;
+  }
+
   async stop({ flatten = false } = {}) {
     if (!this.running) return false;
     if (flatten) for (const p of this.open()) await this.close(p, 'stopped by you', this.coins.get(p.coin)?.price);
@@ -354,6 +402,8 @@ export class CryptoSwarm {
     if (!this.running) return;
     const now = this.now();
     const c = this.cfg;
+    // live: the record against the exchange, every 15 minutes (and once at start)
+    if (this.mode === 'live' && now - (this.reconciledAt ?? 0) >= 15 * MIN) await this.reconcileLive().catch((err) => this.logFn('warn', `position check: ${err?.message ?? err}`));
     for (const cs of this.coins.values()) {
       try {
         if (now - cs.dailyAt >= 6 * HOUR) {
@@ -1072,6 +1122,8 @@ export class CryptoSwarm {
       totals: { trades: closed.length, wins: closed.filter((p) => p.pnl > 0).length, pnl: closed.reduce((s, p) => s + p.pnl, 0) },
       byAgent,
       labBook: this.labBook,
+      /** live: where the swarm's record and the exchange's positions differ (reconcileLive) */
+      mismatch: this.mode === 'live' ? (this.mismatch ?? []) : [],
       coins,
       lines: this.lines.slice(-150),
       forest: { samples: this.samples.length, trained: fs ? { n: fs.n, accuracy: fs.accuracy, baseline: fs.baseline, trainedAt: fs.trainedAt } : null, shadowOpen: this.shadow.open.length },

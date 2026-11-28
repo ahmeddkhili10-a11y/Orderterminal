@@ -626,6 +626,8 @@ export interface CSwarmState {
   byAgent: Record<'auction' | 'trend', { trades: number; wins: number; pnl: number; avgR: number | null }>;
   /** per deployed Lab strategy: what the council did with its signals, and what the blocked ones would have made (R) */
   labBook?: Record<string, LabBook>;
+  /** live: where the swarm's record and the exchange's positions differ (warned, never acted on) */
+  mismatch?: { key: string; text: string }[];
   coins: { coin: string; symbol: string; price: number; feed: string; feedError: string | null; funding: number | null; daily: { dir: number; up: number } | null; engines: Record<string, { state: string; warm: boolean; lastSkip: { t: number; event: string; reason: string } | null; lastSignal: { setup: string; side: string; t: number } | null }> }[];
   lines: CSwarmLine[];
   forest: { samples: number; trained: { n: number; accuracy: number | null; baseline: number | null; trainedAt: number } | null; shadowOpen: number };
