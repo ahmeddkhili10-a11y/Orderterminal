@@ -1,0 +1,8 @@
+{
+  "name": "novus-ordo-book",
+  "private": true,
+  "description": "The Build-Your-Own Crypto Trading Terminal bundle by Quincy Gininda: sources and build",
+  "type": "module",
+  "scripts": { "build": "node build.mjs" },
+  "dependencies": { "highlight.js": "11.11.1", "marked": "15.0.12" }
+}

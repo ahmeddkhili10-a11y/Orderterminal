@@ -1,0 +1,21 @@
+/* The books' covers: black and chrome, each book's accent colour. Used for the A4 cover page and the Gumroad images. */
+.page { position: relative; overflow: hidden; box-sizing: border-box; color: #e8ebef; font-family: 'Inter', sans-serif;
+  background: radial-gradient(ellipse 90% 55% at 50% 34%, #1a1f27 0%, #0b0e12 55%, #050608 100%); }
+.a4 { width: 210mm; height: 297mm; }
+.grid { position: absolute; inset: 0; opacity: 0.07; background-image: linear-gradient(#fff 1px, transparent 1px), linear-gradient(90deg, #fff 1px, transparent 1px); background-size: 12mm 12mm; background-position: center; }
+.frame { position: absolute; inset: 11mm; border: 0.4mm solid rgba(255,255,255,0.10); border-radius: 3mm; }
+.top { position: absolute; top: 20mm; left: 22mm; right: 22mm; display: flex; justify-content: space-between; font: 600 8pt 'JetBrains Mono', monospace; letter-spacing: 0.2em; color: #8b939e; text-transform: uppercase; }
+.top b { color: var(--acc); font-weight: 700; }
+.halo { position: absolute; top: 38mm; left: 50%; transform: translateX(-50%); width: 130mm; height: 100mm; background: radial-gradient(closest-side, color-mix(in srgb, var(--acc) 22%, transparent), transparent 72%); }
+.emblem { position: absolute; top: 50mm; left: 50%; transform: translateX(-50%); width: 64mm; height: 64mm; }
+.word { position: absolute; top: 128mm; left: 50%; transform: translateX(-50%); height: 13mm; }
+.rule { position: absolute; top: 146mm; left: 50%; width: 36mm; margin-left: -18mm; height: 0.7mm; background: var(--acc); border-radius: 1mm; box-shadow: 0 0 6mm var(--acc); }
+.title { position: absolute; top: 154mm; left: 14mm; right: 14mm; text-align: center; font: 800 30pt 'Inter Display', 'Inter', sans-serif; letter-spacing: -0.01em; color: #f6f8fa; line-height: 1.08; }
+.sub { position: absolute; top: 172mm; left: 26mm; right: 26mm; text-align: center; font-size: 12pt; line-height: 1.45; color: #a3abb6; }
+.modes { position: absolute; top: 196mm; left: 14mm; right: 14mm; display: flex; justify-content: center; flex-wrap: wrap; gap: 2.6mm; }
+.modes span { font: 600 8.2pt 'Inter', sans-serif; letter-spacing: 0.08em; text-transform: uppercase; color: #d3d8df; border: 0.3mm solid rgba(255,255,255,0.18); border-radius: 10mm; padding: 1.6mm 4mm; background: rgba(255,255,255,0.035); }
+.struct { position: absolute; top: 212mm; left: 0; right: 0; text-align: center; font: 600 8.4pt 'JetBrains Mono', monospace; letter-spacing: 0.22em; text-transform: uppercase; color: var(--acc); }
+.by { position: absolute; bottom: 33mm; left: 0; right: 0; text-align: center; }
+.by .l { font: 600 8.5pt 'Inter', sans-serif; letter-spacing: 0.32em; text-transform: uppercase; color: #8b939e; }
+.by .n { display: block; margin: 2.5mm auto 0; height: 9.5mm; }
+.foot { position: absolute; bottom: 19mm; left: 22mm; right: 22mm; display: flex; justify-content: space-between; font: 500 7.6pt 'JetBrains Mono', monospace; letter-spacing: 0.16em; color: #6d7580; text-transform: uppercase; }
