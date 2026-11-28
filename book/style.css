@@ -102,3 +102,6 @@ svg.dia { display: block; width: 100%; height: auto; margin: 6pt 0 12pt; break-i
 .kbd { font-family: 'JetBrains Mono', monospace; font-size: 8pt; border: 0.6pt solid #b9c0c8; border-bottom-width: 1.4pt; border-radius: 3pt; padding: 0 3pt; background: #fff; }
 .two { display: grid; grid-template-columns: 1fr 1fr; gap: 10pt; }
 .two > div { break-inside: avoid; }
+
+/* code is copied: no joined glyphs (=== must stay three characters) */
+code, pre.code, .box.prompt .box-b, .box.formula .box-b { font-variant-ligatures: none; font-feature-settings: 'liga' 0, 'calt' 0; }
