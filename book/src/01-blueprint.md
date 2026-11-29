@@ -43,7 +43,7 @@ The desktop process (Electron's *main* process) is a Node program. It holds the 
 
 | Measure | Value |
 |---|---|
-| Source code (excluding tests) | ~127,000 lines |
+| Source code (excluding tests) | ~69,000 lines (~85,000 with tests) |
 | Panels | 60 |
 | Command-line functions | 59, in 3 workspaces (MARKETS, STRATEGY LAB, QUANT DESK) plus the swarm view |
 | Bridge channels (window ↔ desktop) | 138 |

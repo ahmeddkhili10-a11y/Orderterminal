@@ -9,7 +9,7 @@ Most trading software is a black box someone else built. This is the key to the 
 
 **Novus Ordo** is a professional crypto trading terminal I designed and engineered from an empty folder: live order flow from a dozen exchanges, a quant lab that refuses to lie to you, an edge finder that breeds and tests strategies on its own, a council of trading agents that vote on every trade, and a phone line to run all of it from anywhere.
 
-Around 127,000 lines of code. 60 panels. 17 exchange connectors. 81 strategy rules drawn from 104 research papers. 700 automated tests.
+Around 85,000 lines of code. 60 panels. 17 exchange connectors. 81 strategy rules drawn from 104 research papers. 700 automated tests.
 
 This bundle is how it was made — every layer, every decision, every mistake and the fix that followed. Not a course of slides. The engineering itself.
 
