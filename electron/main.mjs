@@ -1,5 +1,5 @@
 // Novus Ordo desktop shell (Electron main process).
-import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, powerMonitor, powerSaveBlocker, safeStorage, screen, shell } from 'electron';
+import { app, BrowserWindow, clipboard, crashReporter, dialog, globalShortcut, ipcMain, Menu, powerMonitor, powerSaveBlocker, safeStorage, screen, shell } from 'electron';
 import { card as tgCard, head as tgHead, note as tgNote } from '../src/shared/tgcard.ts';
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
@@ -33,7 +33,8 @@ import { Probation } from './care/probation.mjs';
 import { Retuner } from './care/retune.mjs';
 import { Remote } from './care/remote.mjs';
 import { crashText, lastErrors, markRunning, markRestart, markStopped, wakeText } from './care/crash.mjs';
-import { endStuck, onScreen, runningPid, waitForAck, writeAck } from './handover.mjs';
+import { endStuck, onScreen, pidAlive, readAck, runningPid, writeAck } from './handover.mjs';
+import { beatWaiter, claimWaiter, clearAlive, decide, judgeDrawing, readAlive, readStatus, sameApp, waitHtml, writeAlive, writeStatus } from './launch.mjs';
 import { handleOf, startTopmostWatch } from './topmostWatch.mjs';
 import { extrasFailedBefore, failedBefore, lastStart, splashHtml, startStartup } from './startup.mjs';
 import { buildSpec } from '../src/lab/flow.ts';
@@ -133,6 +134,12 @@ process.on('uncaughtException', (e) => {
   }
 });
 process.on('unhandledRejection', (e) => log('error', 'unhandled rejection', e instanceof Error ? e : String(e)));
+// a hard crash leaves a crash dump on this computer (never sent anywhere): %APPDATA%\Novus Ordo\Crashpad
+try {
+  crashReporter.start({ uploadToServer: false, compress: true });
+} catch (e) {
+  log('warn', 'could not start the crash recorder', e);
+}
 
 // Safe mode: no GPU acceleration. Turned on automatically when the GPU process
 // crashes or the window stays blank, or by starting with --safe-mode.
@@ -228,21 +235,13 @@ function leaveSafeMode() {
 
 /** the last session did not close properly (its marker was still there): told once the terminal is unlocked */
 let unclean = null;
-// when this copy asked (before the lock: the open copy may answer at once)
-const askedAt = Date.now();
-const primary = app.requestSingleInstanceLock();
-if (!primary) {
-  log('info', 'another copy is already running — asking it to show its window');
-  void handOver();
-} else {
-  unclean = markRunning(userDataDir);
-  // it restarted itself on purpose (safe mode, a restore): not a crash to report
-  if (unclean?.restart) {
-    log('info', `restarted by itself: ${unclean.restart}`);
-    unclean = null;
-  }
-  if (unclean) log('warn', `the last session did not close properly (started ${new Date(unclean.t || 0).toISOString()})`);
-}
+// Only one copy may run. Which one this is, is asked only AFTER the small "starting" window is on
+// screen: when the open copy is frozen, asking blocks for up to 20 seconds (Electron waits for it to
+// answer) — and before, that was 20 seconds of nothing at all after a click.
+/** this copy is the one that runs (null until asked, once the app is ready) */
+let primary = null;
+/** when this copy asked (the open copy's answers must be newer) */
+let askedAt = Date.now();
 
 let win = null;
 /** start-up steps, the watchdog and the small "starting" window (startup.mjs) */
@@ -263,6 +262,18 @@ let screens = null;
 let services = null;
 /** every finished trade, kept for good (care/journal.mjs) */
 let journal = null;
+
+// the open copy's heartbeat (launch.mjs): a second click can tell a copy that is starting, one that
+// is open, and one that is frozen (its heartbeat goes quiet) — and closes a frozen one by itself
+const startedAt = Date.now();
+function startHeartbeat() {
+  // checks only: a copy that has gone quiet once its window is up (e2e/launch2.mjs)
+  const stall = process.env.NOVUS_TEST_STALL_HEARTBEAT === '1';
+  let quietFrom = 0;
+  const beatAlive = () => (stall && boot?.done && (quietFrom ||= Date.now() + 2500) < Date.now() ? false : writeAlive(userDataDir, { pid: process.pid, started: startedAt, step: boot?.current ?? 'starting', shown: !!boot?.done, safe: safeMode }));
+  beatAlive();
+  setInterval(beatAlive, 2000);
+}
 
 /**
  * /journal: the trade journal as a picture, with buttons that redraw it (care/journalCard.mjs). Live
@@ -365,10 +376,7 @@ function createWindow() {
         }
       }, 500);
     }
-    if (!w.isDestroyed() && pendingAck && w.isVisible()) {
-      pendingAck = false;
-      writeAck(userDataDir);
-    }
+    if (!w.isDestroyed() && pendingAck && w.isVisible()) void confirmShowing(w, 'opening', w.__rebuilt ? 2 : 0);
   };
   w.once('ready-to-show', reveal);
   setTimeout(reveal, 5000);
@@ -423,6 +431,8 @@ function createWindow() {
   win.on('enter-full-screen', sendFs);
   win.on('leave-full-screen', sendFs);
   win.on('closed', () => {
+    // replaced by a fresh window because this one was not being drawn: the app carries on
+    if (w.__replacing) return;
     win = null;
     screenState = 'gone';
     ccxtSvc?.closeAll();
@@ -1609,15 +1619,33 @@ Trades are signed here without asking you each time. Most meme coins go to zero 
 }
 
 app.whenReady().then(async () => {
-  if (!primary) return;
   log('info', 'electron ready');
-  boot = startStartup(userDataDir, logFile(), log);
+  // a sign of life first, whatever happens next: the small "starting" window, painted before this
+  // copy asks whether another one is open (that question can block for a while)
   try {
     splash = new BrowserWindow({ width: 460, height: 170, frame: false, resizable: false, movable: true, show: true, center: true, backgroundColor: '#050505', title: 'Novus Ordo — starting', icon: join(root, 'build', 'icon.png'), webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, javascript: false } });
-    void splash.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(splashHtml('opening your data', safeMode))}`).catch(() => undefined);
+    const painted = new Promise((r) => splash.webContents.once('did-finish-load', () => setTimeout(r, 120)));
+    void splash.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(splashHtml('starting', safeMode))}`).catch(() => undefined);
+    await Promise.race([painted, new Promise((r) => setTimeout(r, 1500))]);
   } catch (e) {
     log('warn', 'could not show the starting window', e);
   }
+  askedAt = Date.now();
+  primary = app.requestSingleInstanceLock();
+  if (!primary) {
+    log('info', 'another copy is already running — asking it to show its window');
+    return void handOver();
+  }
+  if (askedAt < Date.now() - 2000) log('warn', `the single-copy check took ${((Date.now() - askedAt) / 1000).toFixed(1)} s (another copy did not answer)`);
+  unclean = markRunning(userDataDir);
+  // it restarted itself on purpose (safe mode, a restore): not a crash to report
+  if (unclean?.restart) {
+    log('info', `restarted by itself: ${unclean.restart}`);
+    unclean = null;
+  }
+  if (unclean) log('warn', `the last session did not close properly (started ${new Date(unclean.t || 0).toISOString()})`);
+  startHeartbeat();
+  boot = startStartup(userDataDir, logFile(), log);
   const say = (name, words) => {
     boot.step(name);
     if (splash && !splash.isDestroyed()) void splash.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(splashHtml(words, safeMode))}`).catch(() => undefined);
@@ -1991,20 +2019,90 @@ app.on('child-process-gone', (_e, d) => {
 });
 
 app.on('second-instance', () => {
+  if (process.env.NOVUS_TEST_STALL_HEARTBEAT === '1') return;
   log('info', 'second launch — bringing the open window to the front');
-  // the answer (handover.mjs) is written once the window is really on screen
+  // heard at once (the new copy shows that it is waiting); the answer that the window is on screen is
+  // written only once a snapshot proves it is being drawn (confirmShowing)
+  writeStatus(userDataDir, 'received', 'bringing the window to the front');
   pendingAck = true;
-  if (!app.isReady()) return;
+  if (!app.isReady() || !boot?.done) return;
   if (!win || win.isDestroyed()) {
     createWindow();
     return;
   }
   rescueWindow(win, 'second launch', true);
-  if (win.isVisible()) {
+  if (win.isVisible()) void confirmShowing(win, 'second launch');
+});
+
+/**
+ * Is the window really on screen and being drawn? Windows can say a window is visible while
+ * nothing is drawn in it (the graphics card stuck, or started with Windows before the screen was
+ * ready) — every click then handed over to an invisible window. A snapshot decides:
+ *   drawn            → the click is answered
+ *   not drawn        → checked again a moment later; then the window is rebuilt from scratch;
+ *   still not drawn  → Novus Ordo restarts without the graphics card (trades carry on on the
+ *                      exchange, with their stops); already without it → you are told why.
+ */
+async function confirmShowing(w, why, attempt = 0) {
+  if (w.__confirming || w.isDestroyed()) return;
+  w.__confirming = true;
+  try {
+    await new Promise((r) => setTimeout(r, attempt === 1 ? 1500 : 300));
+    if (w.isDestroyed()) return;
+    const v = process.env.NOVUS_TEST_UNDRAWN === '1' && !safeMode ? 'blank' : await judgeDrawing(() => w.webContents.capturePage());
+    if (v === 'ok') {
+      pendingAck = false;
+      writeAck(userDataDir);
+      log('info', `${why}: the window is on screen and drawing`);
+      return;
+    }
+    log('warn', `${why}: the window is not being drawn (${v})`);
+    if (attempt === 0) {
+      w.__confirming = false;
+      return void confirmShowing(w, why, 1);
+    }
+    if (attempt === 1) {
+      writeStatus(userDataDir, 'repairing', 'redrawing the window');
+      log('warn', 'rebuilding the main window from scratch');
+      const old = w;
+      old.__replacing = true;
+      createWindow();
+      win.__rebuilt = true;
+      try {
+        old.destroy();
+      } catch {
+        /* gone */
+      }
+      return;
+    }
+    if (!safeMode) {
+      writeStatus(userDataDir, 'restarting', 'restarting without the graphics card');
+      relaunchSafe('the window would not draw, even rebuilt');
+      return;
+    }
+    // without the graphics card and still nothing drawn: said plainly (a system box needs no drawing of ours)
     pendingAck = false;
     writeAck(userDataDir);
+    void dialog
+      .showMessageBox({
+        type: 'error',
+        title: 'Novus Ordo — the window cannot be drawn',
+        message: 'Novus Ordo is running, but Windows is not drawing its window.',
+        detail: `Trading carries on in the background, and your phone commands still work.\n\nRestart the computer, then open Novus Ordo again. If it happens again, send the log:\n${logFile()}`,
+        buttons: ['Open the log folder', 'OK'],
+        defaultId: 1,
+        noLink: true,
+      })
+      .then((r) => r.response === 0 && shell.openPath(join(userDataDir, 'logs')))
+      .catch(() => undefined);
+  } catch (e) {
+    log('warn', `${why}: the drawing check failed`, e);
+    pendingAck = false;
+    writeAck(userDataDir);
+  } finally {
+    if (!w.isDestroyed()) w.__confirming = false;
   }
-});
+}
 
 /**
  * The terminal's window back where you can see it: un-minimised, on a screen that is plugged in
@@ -2051,19 +2149,108 @@ function rescueWindow(w, why, front = false) {
   }
 }
 
+/** start this copy again as the open one (at most once per click, so it can never loop) */
+function restartSelf(reason) {
+  const n = Number((process.argv.find((a) => a.startsWith('--novus-relaunched=')) ?? '').split('=')[1] || 0);
+  if (n >= 1) {
+    log('warn', `${reason} — but this copy was already started again once: asking instead`);
+    return false;
+  }
+  log('info', `${reason} — starting this copy again`);
+  markRestart(userDataDir, reason);
+  const portable = process.env.PORTABLE_EXECUTABLE_FILE;
+  const args = [...process.argv.slice(1).filter((a) => !a.startsWith('--novus-relaunched=')), `--novus-relaunched=${n + 1}`];
+  app.relaunch(portable ? { execPath: portable, args: [`--novus-relaunched=${n + 1}`] } : { args });
+  app.exit(0);
+  return true;
+}
+
 /**
- * This is a second copy: the open one is asked to show its window (above) and answers once it
- * has. No answer: the open copy is stuck — running in Task Manager with no window — and every
- * click would hand over to it for nothing. You are offered to close it and start again.
+ * This is a second copy (a click while Novus Ordo is already open). It says so at once in a small
+ * window of its own — drawn without the graphics card, so it always shows — and watches the open
+ * copy answer (launch.mjs): its window is proven on screen → this copy leaves; it is repairing
+ * its window or restarting → it waits; it is frozen (its heartbeat has stopped) → it is closed
+ * and this copy starts in its place; it has gone → this copy starts. Many quick clicks show one
+ * waiting window, not many.
  */
 async function handOver() {
-  if (await waitForAck(userDataDir, askedAt, 8000)) {
-    log('info', 'the open copy is showing its window');
+  let box = splash;
+  splash = null;
+  if (!claimWaiter(userDataDir, pidAlive)) {
+    log('info', 'another click is already waiting for the open copy — leaving');
+    try {
+      box?.destroy();
+    } catch {
+      /* gone */
+    }
     app.exit(0);
     return;
   }
-  log('warn', 'the open copy did not show its window within 8 s — it looks stuck');
-  await app.whenReady();
+  const show = (text) => {
+    try {
+      if (!box || box.isDestroyed()) {
+        const a = screen.getPrimaryDisplay().workArea;
+        box = new BrowserWindow({ width: 460, height: 150, x: a.x + Math.round((a.width - 460) / 2), y: a.y + Math.round(a.height / 2 + 110), frame: false, resizable: false, show: true, alwaysOnTop: true, backgroundColor: '#050505', title: 'Novus Ordo', icon: join(root, 'build', 'icon.png'), webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, javascript: false } });
+      }
+      if (box.__text !== text) {
+        box.__text = text;
+        void box.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(waitHtml(text))}`).catch(() => undefined);
+      }
+    } catch (e) {
+      log('warn', 'could not show the waiting window', e);
+    }
+  };
+  const leave = (code = 0) => {
+    try {
+      box?.destroy();
+    } catch {
+      /* gone */
+    }
+    app.exit(code);
+  };
+  let said = '';
+  for (;;) {
+    beatWaiter(userDataDir);
+    const now = Date.now();
+    const alive = readAlive(userDataDir);
+    // a process number that is not Novus Ordo (Windows reuses them) is the same as no open copy
+    const isOurs = (pid) => pidAlive(pid) && sameApp(pid);
+    const d = decide({ now, askedAt, ack: readAck(userDataDir, askedAt), alive, status: readStatus(userDataDir), pidAlive: isOurs });
+    if (d.text && d.text !== said) {
+      said = d.text;
+      log('info', `second launch: ${d.act} — ${d.text}`);
+    }
+    if (d.act === 'done') {
+      log('info', 'the open copy is showing its window');
+      return leave(0);
+    }
+    if (d.act === 'relaunch') {
+      if (restartSelf('the open copy has gone')) return;
+      break;
+    }
+    if (d.act === 'kill') {
+      show(d.text);
+      log('warn', `the open copy (process ${alive.pid}) ${/not answering/.test(d.text) ? 'is not answering' : 'is frozen'} — closing it`);
+      const gone = await endStuck(alive.pid);
+      log(gone ? 'info' : 'warn', gone ? 'the frozen copy is closed' : 'the frozen copy is still there');
+      if (gone && restartSelf('a frozen copy was closed')) return;
+      break;
+    }
+    if (d.act === 'ask') break;
+    show(d.text);
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  try {
+    box?.destroy();
+  } catch {
+    /* gone */
+  }
+  await askAboutStuck();
+}
+
+/** the unusual case, after a long wait: you decide (the old way) */
+async function askAboutStuck() {
+  log('warn', 'the open copy did not show its window — asking what to do');
   const auto = process.env.NOVUS_HANDOVER;
   const pick =
     auto === 'restart'
@@ -2089,7 +2276,8 @@ async function handOver() {
     app.exit(0);
     return;
   }
-  const pid = runningPid(userDataDir);
+  const alive = readAlive(userDataDir);
+  const pid = alive?.pid && alive.pid !== process.pid && sameApp(alive.pid) ? alive.pid : runningPid(userDataDir);
   if (pid) {
     log('warn', `closing the stuck copy (process ${pid})`);
     const gone = await endStuck(pid);
@@ -2097,7 +2285,7 @@ async function handOver() {
   } else log('warn', 'the stuck copy left no process number — starting again anyway');
   markRestart(userDataDir, 'a stuck copy was closed');
   const portable = process.env.PORTABLE_EXECUTABLE_FILE;
-  app.relaunch(portable ? { execPath: portable, args: [] } : { args: process.argv.slice(1) });
+  app.relaunch(portable ? { execPath: portable, args: [] } : { args: process.argv.slice(1).filter((a) => !a.startsWith('--novus-relaunched=')) });
   app.exit(0);
 }
 
@@ -2113,7 +2301,10 @@ app.on('will-quit', () => {
   // the computer gets its usual sleep back with the app closed (Windows lets go of it anyway)
   if (awakeId !== null) powerSaveBlocker.stop(awakeId);
   // closed properly: no crash report next time
-  if (primary) markStopped(userDataDir);
+  if (primary) {
+    markStopped(userDataDir);
+    clearAlive(userDataDir);
+  }
   lab?.shutdownFarm();
   void dbw?.terminate();
   db?.close();

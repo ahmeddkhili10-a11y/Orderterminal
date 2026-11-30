@@ -2,7 +2,7 @@
 //   1. the open copy is fine but minimised: a second click brings its window back at once
 //   2. its window is off every screen (a monitor unplugged): a second click brings it back
 //   3. the open copy is stuck (in Task Manager, answering nothing, no window): the second copy
-//      waits, notices, closes the stuck one and starts a fresh copy whose window shows
+//      waits, notices, closes the stuck one by itself and starts a fresh copy whose window shows
 //
 //   npm run build && npm run build:main && xvfb-run -a node e2e/launch.mjs
 import { spawn } from 'node:child_process';
@@ -97,10 +97,10 @@ try {
     BrowserWindow.getAllWindows()[0].hide();
   });
   const r2 = await click({ NOVUS_HANDOVER: 'restart' });
-  expect(r2.code === 0 && r2.ms >= 7500 && r2.ms < 30_000, `the second copy waited for an answer, then acted (${r2.ms} ms)`);
+  expect(r2.code === 0 && r2.ms >= 11_000 && r2.ms < 40_000, `the second copy waited for an answer, then acted (${r2.ms} ms)`);
   expect(!alive(pidA), 'the stuck copy was closed');
   const log2 = readLog();
-  expect(/did not show its window within 8 s/.test(log2) && /closing the stuck copy/.test(log2), 'the log says what happened');
+  expect(/is not answering — closing it/.test(log2) && /the frozen copy is closed/.test(log2) && !/asking what to do/.test(log2), 'the log says what happened (closed by itself, nothing asked)');
   // the fresh copy starts and shows its window
   const before = (log2.match(/window shown/g) ?? []).length;
   const until = Date.now() + 60_000;
