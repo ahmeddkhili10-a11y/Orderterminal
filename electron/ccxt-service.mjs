@@ -13,6 +13,24 @@ const AUTH_CANDLES = new Set(['luno']);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const BOOK_DEPTH = 500;
 
+/** how long an exchange's market list may take, and one page of candles or funding (a whole answer, not just its start) */
+export const MARKETS_MS = 30_000;
+export const READ_MS = 30_000;
+
+/**
+ * A promise with a time limit. CCXT's own limit stops at the start of the answer: a connection that
+ * stalls half-way through the data (a Wi-Fi or internet blip) left the request waiting for ever —
+ * the "connecting" that never ended, and history that choked until the app was reloaded.
+ */
+export function deadline(p, ms, what) {
+  let t;
+  const limit = new Promise((_, reject) => {
+    t = setTimeout(() => reject(Object.assign(new Error(`${what} did not answer in ${Math.round(ms / 1000)} s`), { stalled: true })), ms);
+    t.unref?.();
+  });
+  return Promise.race([p, limit]).finally(() => clearTimeout(t));
+}
+
 // CCXT is large (100+ exchanges, ~1,000 files): load it after the window is up
 let ccxt = null;
 export async function loadCcxt() {
@@ -82,6 +100,44 @@ export class CcxtService {
     this.privateCache = new Map();
     this.streams = new Map();
     this.gate = new RateGate();
+  }
+
+  /**
+   * The exchange's market list, within a time limit. CCXT remembers its first attempt for good —
+   * a failed or stalled one too, so one network blip broke that exchange until the app was
+   * reloaded. A failure is forgotten here (and a cached connection dropped), so the next call asks
+   * the exchange again.
+   */
+  async ready(ex, ms = this.marketsMs ?? MARKETS_MS) {
+    try {
+      return await deadline(ex.loadMarkets(), ms, `${ex.name ?? ex.id ?? 'the exchange'} (its market list)`);
+    } catch (e) {
+      ex.marketsLoading = undefined;
+      ex.reloadingMarkets = false;
+      this.forget(ex);
+      throw e;
+    }
+  }
+
+  /** a read-only request (candles, funding, prices) within a time limit; a stalled connection is dropped */
+  async read(ex, fn, what, ms = this.readMs ?? READ_MS) {
+    try {
+      return await deadline(Promise.resolve().then(fn), ms, `${ex.name ?? ex.id ?? 'the exchange'} (${what})`);
+    } catch (e) {
+      if (e?.stalled) this.forget(ex);
+      throw e;
+    }
+  }
+
+  /** a public connection that went wrong: the next call makes a fresh one */
+  forget(ex) {
+    for (const [k, v] of this.publicCache) {
+      if (v !== ex) continue;
+      this.publicCache.delete(k);
+      void Promise.resolve()
+        .then(() => ex.close?.())
+        .catch(() => undefined);
+    }
   }
 
   publicExchange(id, pro = false) {
@@ -154,7 +210,7 @@ export class CcxtService {
 
   async markets(id) {
     const ex = this.publicExchange(id);
-    const m = await ex.loadMarkets();
+    const m = await this.ready(ex);
     return Object.values(m)
       .filter((x) => x.active !== false)
       .map((x) => ({ symbol: x.symbol, base: x.base, quote: x.quote, type: x.type, contract: Boolean(x.contract), linear: x.linear, minAmount: x.limits?.amount?.min ?? null }));
@@ -173,23 +229,23 @@ export class CcxtService {
 
   async ohlcv(id, symbol, timeframe, limit) {
     const ex = this.candleExchange(id);
-    await ex.loadMarkets();
+    await this.ready(ex);
     const tf = ex.timeframes && !ex.timeframes[timeframe] ? Object.keys(ex.timeframes)[0] : timeframe;
-    const rows = await ex.fetchOHLCV(symbol, tf, undefined, limit);
+    const rows = await this.read(ex, () => ex.fetchOHLCV(symbol, tf, undefined, limit), `${symbol} candles`);
     return rows.map(([t, o, h, l, c, v]) => ({ time: t, open: o, high: h, low: l, close: c, volume: v }));
   }
 
   /** Candles from `since` to now, paged (public data; e.g. years of daily candles for a backtest). */
   async history(id, symbol, timeframe, since, max = 6000) {
     const ex = this.candleExchange(id);
-    await ex.loadMarkets();
+    await this.ready(ex);
     if (!ex.markets[symbol]) throw new Error(`${symbol} is not listed on ${ex.name}`);
     const step = ex.parseTimeframe(timeframe) * 1000;
     const out = [];
     let t = since;
     let skips = 0;
     while (out.length < max) {
-      const rows = await ex.fetchOHLCV(symbol, timeframe, t, 1000);
+      const rows = await this.read(ex, () => ex.fetchOHLCV(symbol, timeframe, t, 1000), `${symbol} candles`);
       if (!rows?.length) {
         // nothing yet: asked for years before the coin was listed here (OKX and Bybit answer an empty page) — jump ahead a page and look again
         if (out.length || t + 1000 * step >= Date.now() || ++skips > 60) break;
@@ -207,13 +263,13 @@ export class CcxtService {
   /** Funding-rate history of a perpetual (public data), oldest first: { time, rate } per funding interval. */
   async fundingHistory(id, symbol, since, max = 20000, until = Infinity) {
     const ex = this.publicExchange(id);
-    await ex.loadMarkets();
+    await this.ready(ex);
     if (!ex.has.fetchFundingRateHistory) throw new Error(`${ex.name} has no funding history`);
     if (!ex.markets[symbol]) throw new Error(`${symbol} is not listed on ${ex.name}`);
     const out = [];
     let t = since;
     while (out.length < max) {
-      const rows = await ex.fetchFundingRateHistory(symbol, t, 1000);
+      const rows = await this.read(ex, () => ex.fetchFundingRateHistory(symbol, t, 1000), `${symbol} funding`);
       if (!rows?.length) break;
       for (const r of rows) if (Number.isFinite(r.fundingRate) && (!out.length || r.timestamp > out[out.length - 1].time)) out.push({ time: r.timestamp, rate: r.fundingRate });
       const last = rows[rows.length - 1].timestamp;
@@ -225,9 +281,9 @@ export class CcxtService {
 
   async tickers(id) {
     const ex = this.publicExchange(id);
-    await ex.loadMarkets();
+    await this.ready(ex);
     if (!ex.has.fetchTickers) return [];
-    const t = await ex.fetchTickers();
+    const t = await this.read(ex, () => ex.fetchTickers(), 'prices');
     return Object.values(t).map((x) => ({
       symbol: x.symbol,
       last: x.last ?? x.close,
@@ -240,7 +296,7 @@ export class CcxtService {
 
   async ticker(id, symbol) {
     const ex = this.publicExchange(id);
-    await ex.loadMarkets();
+    await this.ready(ex);
     const x = await ex.fetchTicker(symbol);
     return { symbol, last: x.last ?? x.close, change24hPct: x.percentage ?? 0, volume24hUsd: x.quoteVolume ?? 0, high24h: x.high, low24h: x.low };
   }
@@ -257,22 +313,38 @@ export class CcxtService {
     this.streams.set(sid, state);
     const status = (state_, error) => emit({ kind: 'status', state: state_, error });
     (async () => {
-      status('connecting');
+      // connecting never lasts for ever: a market list that does not come is given up on in 30 s and
+      // asked for again — 3 s, 6 s, 12 s… up to a minute apart, with a fresh connection each time
       let ex;
-      try {
-        const pro = Boolean(this.lib.pro[exchangeId]);
-        const Cls = pro ? this.lib.pro[exchangeId] : this.lib[exchangeId];
-        if (!Cls) throw new Error(`unknown exchange ${exchangeId}`);
-        ex = new Cls({ enableRateLimit: true, newUpdates: true });
-        // testnet bots must read testnet prices, not the live market
-        if (opts.sandbox) ex.setSandboxMode(true);
-        state.ex = ex;
-        await ex.loadMarkets();
-        if (!ex.markets[symbol]) throw new Error(`${symbol} not listed on ${ex.name}`);
-      } catch (e) {
-        status('error', String(e?.message ?? e));
-        return;
+      let wait = this.retryMs ?? 3000;
+      for (;;) {
+        if (state.stop) return;
+        status('connecting');
+        try {
+          const pro = Boolean(this.lib.pro[exchangeId]);
+          const Cls = pro ? this.lib.pro[exchangeId] : this.lib[exchangeId];
+          if (!Cls) throw Object.assign(new Error(`unknown exchange ${exchangeId}`), { final: true });
+          ex = new Cls({ enableRateLimit: true, newUpdates: true });
+          // testnet bots must read testnet prices, not the live market
+          if (opts.sandbox) ex.setSandboxMode(true);
+          state.ex = ex;
+          await this.ready(ex);
+          if (!ex.markets[symbol]) throw Object.assign(new Error(`${symbol} not listed on ${ex.name}`), { final: true });
+          break;
+        } catch (e) {
+          if (state.stop) return;
+          const why = String(e?.message ?? e);
+          // a market that is not there will not appear by asking again
+          if (e?.final) return void status('error', why);
+          status('error', `${why} — trying again in ${Math.round(wait / 1000)} s`);
+          void Promise.resolve()
+            .then(() => ex?.close?.())
+            .catch(() => undefined);
+          await sleep(wait);
+          wait = Math.min(wait * 2, 60_000);
+        }
       }
+      if (state.stop) return;
       status('open');
       const loops = [this.tradeLoop(state, ex, symbol, emit, status), this.bookLoop(state, ex, symbol, emit), this.statsLoop(state, ex, symbol, emit)];
       if (opts.liquidations && ex.markets[symbol].contract && ex.has.watchLiquidations) loops.push(this.liquidationLoop(state, ex, symbol, emit));
@@ -481,7 +553,7 @@ export class CcxtService {
 
   async account(secretId, symbol) {
     const ex = this.privateExchange(secretId);
-    await ex.loadMarkets();
+    await this.ready(ex);
     const out = { exchange: ex.name, balances: [], positions: [], openOrders: [], myTrades: [], errors: {} };
     try {
       const bal = await ex.fetchBalance();
@@ -583,7 +655,7 @@ export class CcxtService {
   async marketInfo(secretId, symbol) {
     const s = this.vault.reveal(secretId);
     const ex = this.privateExchange(secretId);
-    await ex.loadMarkets();
+    await this.ready(ex);
     const m = ex.markets[symbol];
     if (!m) throw new Error(`${symbol} is not listed on ${ex.name}`);
     const px = await this.refPrice(ex, symbol);
@@ -631,7 +703,7 @@ export class CcxtService {
    */
   async accountBalance(secretId, symbol) {
     const ex = this.privateExchange(secretId);
-    await ex.loadMarkets();
+    await this.ready(ex);
     const m = ex.markets[symbol];
     if (!m) throw new Error(`${symbol} is not listed on ${ex.name}`);
     let bal;
@@ -653,7 +725,7 @@ export class CcxtService {
    */
   async prepareMargin(secretId, symbol, leverage) {
     const ex = this.privateExchange(secretId);
-    await ex.loadMarkets();
+    await this.ready(ex);
     const m = ex.markets[symbol];
     if (!m?.contract) return [];
     const notes = [];
@@ -700,7 +772,7 @@ export class CcxtService {
       row.sandbox = s.fields.sandbox === 'true';
       const limits = this.limits();
       const ex = this.privateExchange(secretId);
-      await ex.loadMarkets();
+      await this.ready(ex);
       const market = ex.markets[req.symbol];
       const { price } = await this.refPrice(ex, req.symbol);
       const quoteUsd = market && !USD_QUOTES.has(market.quote) ? await this.quoteUsd(ex, market.quote) : 1;
@@ -764,7 +836,7 @@ export class CcxtService {
   /** Where an order stands (exchange units): {status, filled, amount, average}. */
   async orderStatus(secretId, orderId, symbol) {
     const ex = this.privateExchange(secretId);
-    await ex.loadMarkets();
+    await this.ready(ex);
     const o = await ex.fetchOrder(orderId, symbol);
     return { status: o.status ?? 'open', filled: o.filled ?? 0, amount: o.amount ?? null, average: o.average ?? o.price ?? null };
   }
@@ -777,7 +849,7 @@ export class CcxtService {
       row.exchange = s.exchange;
       row.sandbox = s.fields.sandbox === 'true';
       const ex = this.privateExchange(secretId);
-      await ex.loadMarkets();
+      await this.ready(ex);
       await ex.cancelOrder(orderId, symbol);
       row.status = 'cancelled';
       return true;
@@ -796,7 +868,7 @@ export class CcxtService {
       row.exchange = s.exchange;
       row.sandbox = s.fields.sandbox === 'true';
       const ex = this.privateExchange(secretId);
-      await ex.loadMarkets();
+      await this.ready(ex);
       let n = 0;
       if (ex.has.cancelAllOrders && symbol) {
         const r = await ex.cancelAllOrders(symbol);
@@ -826,7 +898,7 @@ export class CcxtService {
    */
   async myFills(secretId, symbol, since) {
     const ex = this.privateExchange(secretId);
-    await ex.loadMarkets();
+    await this.ready(ex);
     if (!ex.has.fetchMyTrades) return null;
     const ts = await ex.fetchMyTrades(symbol, since, 500);
     return ts.map((t) => ({
@@ -844,7 +916,7 @@ export class CcxtService {
   /** Open contracts in a symbol (optionally one side); null when the venue can't say. */
   async positionContracts(exOrSecret, symbol, side) {
     const ex = typeof exOrSecret === 'string' ? this.privateExchange(exOrSecret) : exOrSecret;
-    await ex.loadMarkets();
+    await this.ready(ex);
     if (!ex.has.fetchPositions) return null;
     const ps = await ex.fetchPositions([symbol]);
     return ps.filter((p) => p.symbol === symbol && (!side || p.side === side)).reduce((a, p) => a + Math.abs(p.contracts ?? 0), 0);
@@ -858,7 +930,7 @@ export class CcxtService {
       row.exchange = s.exchange;
       row.sandbox = s.fields.sandbox === 'true';
       const ex = this.privateExchange(secretId);
-      await ex.loadMarkets();
+      await this.ready(ex);
       if (!ex.has.fetchPositions) throw new Error(`${ex.name} does not report positions through CCXT`);
       const ps = await ex.fetchPositions([symbol]);
       const p = ps.find((x) => x.symbol === symbol && Math.abs(x.contracts ?? 0) > 0 && (!side || x.side === side));

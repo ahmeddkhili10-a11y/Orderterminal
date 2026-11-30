@@ -1,0 +1,127 @@
+// An exchange that stalls or fails once never stays broken: the history loads again on the next
+// try, and a live stream never says "connecting" for ever.
+import { describe, expect, it } from 'vitest';
+import { CcxtService, deadline } from './ccxt-service.mjs';
+
+const HOUR = 3_600_000;
+const never = () => new Promise(() => {});
+
+/** a fake exchange library; `script` decides, per connection (k) and attempt, what the exchange does */
+function fakeLib(script) {
+  let made = 0;
+  class Fake {
+    constructor() {
+      this.id = 'fakex';
+      this.name = 'FakeX';
+      this.k = made++;
+      this.tries = 0;
+      this.timeframes = { '1h': '1h' };
+      this.has = { watchTrades: true, watchOrderBook: true };
+      this.closed = false;
+    }
+    // as CCXT does: the first attempt is remembered — a failed or stalled one too
+    loadMarkets() {
+      if (this.marketsLoading === undefined) this.marketsLoading = Promise.resolve(script.markets(this.k, ++this.tries)).then((m) => (this.markets = m));
+      return this.marketsLoading;
+    }
+    parseTimeframe() {
+      return 3600;
+    }
+    fetchOHLCV(symbol, tf, since) {
+      return script.candles ? script.candles(this.k) : [[Date.now() - 2 * HOUR, 1, 2, 0.5, 1.5, 10], [Date.now() - HOUR, 1.5, 2, 1, 1.8, 12]];
+    }
+    fetchTicker() {
+      return { last: 1 };
+    }
+    watchTrades() {
+      return never();
+    }
+    watchOrderBook() {
+      return never();
+    }
+    close() {
+      this.closed = true;
+      return Promise.resolve();
+    }
+  }
+  return { lib: { fakex: Fake, pro: { fakex: Fake } }, made: () => made };
+}
+const MARKETS = { 'BTC/USDT': { symbol: 'BTC/USDT' } };
+const svcWith = (script, o = {}) => {
+  const f = fakeLib(script);
+  const svc = new CcxtService({ list: () => [] }, { lib: f.lib });
+  svc.marketsMs = o.marketsMs ?? 60;
+  svc.readMs = o.readMs ?? 60;
+  svc.retryMs = o.retryMs ?? 10;
+  return { svc, made: f.made };
+};
+
+describe('history from an exchange that stalls or fails', () => {
+  it('a market list that failed once is asked for again (CCXT alone kept the failure for good)', async () => {
+    const { svc } = svcWith({ markets: (k) => (k === 0 ? Promise.reject(new Error('fetch failed')) : MARKETS) });
+    await expect(svc.history('fakex', 'BTC/USDT', '1h', Date.now() - 3 * HOUR)).rejects.toThrow(/fetch failed/);
+    const bars = await svc.history('fakex', 'BTC/USDT', '1h', Date.now() - 3 * HOUR);
+    expect(bars.length).toBe(2);
+  });
+
+  it('a market list that never comes is given up on in time, and the next try uses a fresh connection', async () => {
+    const { svc, made } = svcWith({ markets: (k) => (k === 0 ? never() : MARKETS) });
+    await expect(svc.history('fakex', 'BTC/USDT', '1h', Date.now() - 3 * HOUR)).rejects.toThrow(/FakeX \(its market list\) did not answer/);
+    expect((await svc.history('fakex', 'BTC/USDT', '1h', Date.now() - 3 * HOUR)).length).toBe(2);
+    expect(made()).toBe(2);
+  });
+
+  it('a page of candles that stalls half-way is cut off, and the next try works', async () => {
+    const { svc } = svcWith({ markets: () => MARKETS, candles: (k) => (k === 0 ? never() : [[Date.now() - HOUR, 1, 1, 1, 1, 1]]) });
+    await expect(svc.history('fakex', 'BTC/USDT', '1h', Date.now() - 3 * HOUR)).rejects.toThrow(/BTC\/USDT candles\) did not answer/);
+    expect((await svc.history('fakex', 'BTC/USDT', '1h', Date.now() - 3 * HOUR)).length).toBe(1);
+  });
+
+  it('the time limit lets a quick answer through untouched', async () => {
+    expect(await deadline(Promise.resolve(7), 50, 'x')).toBe(7);
+    await expect(deadline(Promise.reject(new Error('no')), 50, 'x')).rejects.toThrow('no');
+    await expect(deadline(never(), 20, 'Binance (candles)')).rejects.toMatchObject({ stalled: true, message: 'Binance (candles) did not answer in 0 s' });
+  });
+});
+
+describe('a live stream never says "connecting" for ever', () => {
+  const until = async (fn, ms = 2000) => {
+    const end = Date.now() + ms;
+    while (!fn() && Date.now() < end) await new Promise((r) => setTimeout(r, 5));
+    return fn();
+  };
+
+  it('a stalled, then a failed market list: it says so, tries again with a fresh connection, and opens', async () => {
+    const { svc, made } = svcWith({ markets: (k) => (k === 0 ? never() : k === 1 ? Promise.reject(new Error('ECONNRESET')) : MARKETS) });
+    const seen = [];
+    svc.subscribe('s1', 'fakex', 'BTC/USDT', (m) => m.kind === 'status' && seen.push(m.error ? `${m.state}: ${m.error}` : m.state));
+    expect(await until(() => seen.includes('open'))).toBe(true);
+    svc.unsubscribe('s1');
+    expect(seen[0]).toBe('connecting');
+    expect(seen[1]).toMatch(/^error: FakeX \(its market list\) did not answer in 0 s — trying again in 0 s$/);
+    expect(seen).toContain('error: ECONNRESET — trying again in 0 s');
+    expect(seen.at(-1)).toBe('open');
+    expect(made()).toBe(3);
+  });
+
+  it('a market that is not listed is said once, not retried', async () => {
+    const { svc, made } = svcWith({ markets: () => ({}) });
+    const seen = [];
+    svc.subscribe('s2', 'fakex', 'NOPE/USDT', (m) => m.kind === 'status' && seen.push(m.error ? `${m.state}: ${m.error}` : m.state));
+    await until(() => seen.length >= 2);
+    await new Promise((r) => setTimeout(r, 60));
+    svc.unsubscribe('s2');
+    expect(seen).toEqual(['connecting', 'error: NOPE/USDT not listed on FakeX']);
+    expect(made()).toBe(1);
+  });
+
+  it('stops retrying once the stream is closed', async () => {
+    const { svc, made } = svcWith({ markets: () => Promise.reject(new Error('down')) }, { retryMs: 30 });
+    svc.subscribe('s3', 'fakex', 'BTC/USDT', () => {});
+    await new Promise((r) => setTimeout(r, 15));
+    svc.unsubscribe('s3');
+    const n = made();
+    await new Promise((r) => setTimeout(r, 120));
+    expect(made()).toBe(n);
+  });
+});
