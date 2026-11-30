@@ -52,6 +52,9 @@ Novus Ordo ships as a desktop app built with Electron. The desktop app adds:
 - If it stays blank because of a graphics-driver problem, the app notices and restarts itself in **safe mode** (no GPU acceleration). You can also choose **Help → Restart in safe mode**, or start it with `--safe-mode`.
 - **Help → Open log folder** shows `novus.log`, with startup timings and any errors. Send that file when reporting a problem.
 - Clicking the icon again while it is starting does not open a second copy; it brings the running window to the front.
+- Every click shows the small *Starting…* window within a second or two, before anything that can wait (`electron/launch.mjs`). If a copy is already open, it must prove its window is being drawn (a snapshot) before the click closes: a window that is not drawn is rebuilt, then the app restarts without the GPU; a frozen copy, or one that no longer hears clicks, is closed and replaced by itself (its heartbeat, `alive.json`, tells). Only Novus Ordo's own process is ever closed. Checked by `e2e/launch.mjs` and `e2e/launch2.mjs`.
+- Still stuck: run **Repair and start Novus Ordo.cmd** (next to the exe in the zip): it closes every copy and starts a fresh one. Crash dumps, if any, are kept locally in `%APPDATA%\Novus Ordo\Crashpad`.
+- Unblock the downloaded zip before extracting it (right-click → Properties → Unblock), or Windows asks *Run / Don't run* on every start.
 
 Build them yourself on Windows with `npm ci && npm run dist:win` (outputs to `release/`), or run the **Desktop app** GitHub Actions workflow (Actions → Desktop app → Run workflow, or push a `v*` tag) which builds Windows, macOS and Linux packages and attaches them as artifacts. Builds are unsigned, so Windows SmartScreen shows *More info → Run anyway* the first time.
 
