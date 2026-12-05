@@ -285,6 +285,12 @@ try {
   await page.waitForSelector('[data-farm]', { timeout: 10_000 });
   expect(/Stopped/.test(await page.locator('.farm-title').innerText()) && (await page.locator('[data-stage]').count()) === 10, 'FARM: the edge finder, stopped, with its ten-step gauntlet (steady, double costs and the vault among them)');
   expect((await page.locator('[data-farm] [data-status] > div').count()) === 4, 'a status strip at the top: the engine, its data, what is standing, the search');
+  {
+    // the scalping army sits at the top: forming (nothing proven yet), with the switch that points the search at scalping
+    const army = page.locator('[data-farm] [data-army]');
+    const txt = (await army.count()) ? await army.innerText() : '';
+    expect(/THE SCALPING ARMY/i.test(txt) && (await page.locator('[data-farm] [data-army-focus]').count()) === 1 && /No proven scalping strategy yet|forming|member/i.test(txt), 'the scalping army is at the top of the edge finder, with the Scalping focus switch');
+  }
   await page.click('[data-farm] button:has-text("Settings")');
   await page.fill('.farm-settings input', 'BTC');
   // the 1- and 5-minute scalping paces are on by default: this run has seeded only hourly and 15-minute candles
