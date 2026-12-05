@@ -913,6 +913,7 @@ function registerIpc() {
   handle('lab:farm-stop', () => lab.farmStop(true));
   handle('lab:farm-pin', (_e, id, on) => lab.farmPin(String(id), Boolean(on)));
   handle('lab:farm-account', (_e, usd, zar) => lab.farmAccount(usd, zar));
+  handle('lab:army-deploy', (_e, authority) => deployArmy(authority === 'council' ? 'council' : 'tested'));
   // candles from the Lab's own history cache (a year of hourly bars for the Quant desk's seasonality map)
   handle('lab:bars', async (_e, coin, tf, years) => {
     const c = String(coin ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
@@ -1438,7 +1439,7 @@ Trades are signed here without asking you each time. Most meme coins go to zero 
     commandsFor = sig;
     commands = new TelegramCommands(s.fields.token, chat, () => ({ ...tgStatus, wallet: walletReply() }), fetch, (e) => console.warn('telegram', e?.message ?? e), {
       answerBasics: () => basicsOn,
-      command: async (cmd) => (cmd === '/journal' || cmd === '/pnl' || cmd === '/trades' ? [await journalReply()] : cmd === '/teams' ? approvals.pool() : cmd === '/stars' ? approvals.starPool() : remote.command(cmd)),
+      command: async (cmd) => (cmd === '/journal' || cmd === '/pnl' || cmd === '/trades' ? [await journalReply()] : cmd === '/teams' ? approvals.pool() : cmd === '/army' ? approvals.armyPool() : cmd === '/stars' ? approvals.starPool() : remote.command(cmd)),
       callback: async (data) => (String(data).startsWith('jn:') ? { ...(await journalReply(data)), edit: true } : String(data).startsWith('rc:') ? remote.tap(data) : String(data).startsWith('pb:') ? probation.tap(data) : String(data).startsWith('rt:') ? retuner.tap(data) : approvals.tap(data)),
     });
     void commands.run();
@@ -1736,6 +1737,10 @@ app.whenReady().then(async () => {
       lab.deploy({ spec: { ...built.spec, name: m.name }, tfH: m.tfH, stats: { sharpe: m.oos.sharpe, t: m.oos.t, dsr: m.dsr, trades: m.oos.trades, ...testedStats(m.oos, m.tfH), verdict: `edge finder · ${m.via === 'star' ? 'star (over 200 % a year)' : 'team'} · ${m.stage} · from your phone` }, authority }, { crypto: true, meme: false }, m.coins);
       log('info', `deployed "${m.name}" from Telegram (${authority})`);
     },
+    // the scalping army: every member at once, with the swarm's coins and a slot for each
+    army: () => lab?.farmState().army ?? null,
+    recruits: () => lab?.farmState().armyRecruits ?? [],
+    deployArmy: (authority) => deployArmy(authority, 'phone'),
     swarm: () => (cswarm ? { running: cswarm.running, mode: cswarm.mode } : null),
     waiting: () => lab?.farmState().teamWait ?? [],
     // proven on fresh data and over 200 % a year: offered one by one
@@ -2147,6 +2152,40 @@ function rescueWindow(w, why, front = false) {
   } catch (e) {
     log('warn', `could not bring the window back (${why})`, e);
   }
+}
+
+/**
+ * Deploy the scalping army (farm.ts): every member not deployed yet, each on its own tested coins
+ * and each on probation; then the swarm trades every coin the army needs (the eight with the most
+ * members) with a slot for each member — briefly stopped and started again if it is running (open
+ * trades stay on the exchange with their stops and are picked up again).
+ */
+async function deployArmy(authority = 'tested', via = 'screen') {
+  await services;
+  const army = lab.farmState().army;
+  if (!army?.members?.length) throw new Error('there is no scalping army yet — leave the edge finder running on the scalping paces');
+  const have = new Set(lab.deployedList.map((d) => d.spec.name));
+  let added = 0;
+  for (const m of army.members) {
+    if (have.has(m.name)) continue;
+    const built = buildSpec(m.flow);
+    lab.deploy({ spec: { ...built.spec, name: m.name }, tfH: m.tfH, stats: { sharpe: m.oos.sharpe, t: m.oos.t, dsr: m.dsr, trades: m.oos.trades, ...testedStats(m.oos, m.tfH), verdict: `edge finder · scalping army · ${m.stage}${via === 'phone' ? ' · from your phone' : ''}` }, authority: authority === 'council' ? 'council' : 'tested' }, { crypto: true, meme: false }, m.coins);
+    added++;
+  }
+  const count = new Map();
+  for (const m of army.members) for (const c of m.coins ?? []) count.set(c, (count.get(c) ?? 0) + 1);
+  const armyCoins = [...count.entries()].sort((a, b) => b[1] - a[1]).map(([c]) => c);
+  const cur = cswarm.cfg;
+  const coins = [...new Set([...armyCoins, ...cur.coins])].slice(0, 8);
+  const maxOpen = Math.max(cur.risk.maxOpen ?? 2, Math.min(8, army.members.length));
+  if (coins.join() !== cur.coins.join() || maxOpen !== cur.risk.maxOpen) {
+    const was = cswarm.running;
+    if (was) await cswarm.stop();
+    cswarm.setConfig({ coins, risk: { maxOpen } });
+    if (was) await cswarm.start();
+  }
+  log('info', `scalping army deployed (${via}, ${authority}): ${added} new of ${army.members.length} members, coins ${coins.join(' ')}, up to ${maxOpen} at once`);
+  return { added, members: army.members.length, coins, maxOpen };
 }
 
 /** start this copy again as the open one (at most once per click, so it can never loop) */

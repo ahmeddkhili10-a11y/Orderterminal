@@ -153,6 +153,42 @@ export function heldText(held, { all = false } = {}) {
   ]);
 }
 
+/** the pace of a scalping member, by its candles */
+const tfWords = (tfH) => (tfH <= 1 / 60 + 1e-9 ? '1-minute' : tfH <= 1 / 12 + 1e-9 ? '5-minute' : tfH <= 0.25 + 1e-9 ? '15-minute' : tfH <= 1 ? 'hourly' : `${tfH}-hour`);
+
+/** the scalping army, for the phone */
+export function armyText(a, { title, swarm } = {}) {
+  const n = a.members.length;
+  const slots = Math.min(8, n);
+  const members = a.members.map((m) => {
+    const w = flowWords(m.flow);
+    const win = Number.isFinite(m.oos?.winRate) ? ` · wins ${winWords(m.oos.winRate, m.oos.trades)}` : '';
+    return `⚡ <b>${e(w ? w.entries.join(' + ') : m.name.split(' · ')[0])}</b>\n      <i>${tfWords(m.tfH)} · ${e((m.coins ?? []).join(' '))} · ${Math.round(m.weight * 100)}% of the risk${win}</i>`;
+  });
+  return card([
+    head('⚔️', title ?? 'The scalping army is ready', `${n} proven scalping strategies on ${a.coins.length} coins, picked to fit into each other — they trade at the same time, as one unit.`),
+    section(`📈 Together <i>(${Math.round(a.days)} days, on data they never saw and fresh data)</i>`, [
+      table([
+        ['A year (1×)', pct(a.ret, 0)],
+        ['Sharpe', num(a.sharpe)],
+        ['Worst drop', drop(a.maxDD)],
+        ...(a.winRate !== null && Number.isFinite(a.winRate) ? [['Win rate', `${Math.round(a.winRate * 100)}%`]] : []),
+        ...(Number.isFinite(a.perDay) ? [['Trades a day', `≈ ${a.perDay.toFixed(a.perDay < 10 ? 1 : 0)}`]] : []),
+        ['Move together', num(a.corr)],
+      ]),
+    ]),
+    section('⚡ The members', members),
+    section('🧭 If you deploy it', bullets([
+      `The swarm trades ${e(a.coins.slice(0, 8).join(', '))}${a.coins.length > 8 ? ' (the eight with the most members)' : ''}`,
+      `Up to ${slots} positions at once — each risks ${Math.round((2 / Math.max(2, slots)) * 100)}% of the usual, so the account's risk stays what it was`,
+      'Every entry timed by the Microstructure agent (maker-first, in the book)',
+      'Each member starts on probation at ¼ size; full size after 12 live trades on track',
+    ])),
+    swarmLine(swarm),
+    fine(AUTHORITY_FINE),
+  ]);
+}
+
 const memberOf = (m) => ({ id: m.id, name: m.name, pace: m.pace ?? paceIdOf(m.style), flow: m.flow, tfH: m.tfH, coins: m.coins, oos: m.oos, dsr: m.dsr, stage: m.stage });
 
 export class Approvals {
@@ -173,6 +209,10 @@ export class Approvals {
     this.starsFn = o.stars ?? (() => []);
     /** stars too wide for the account: told about, never offered */
     this.heldFn = o.held ?? (() => []);
+    /** the scalping army (farm.ts), its recruits, and deploying all of it at once */
+    this.armyFn = o.army ?? (() => null);
+    this.recruitsFn = o.recruits ?? (() => []);
+    this.armyDeployFn = o.deployArmy ?? null;
     this.now = o.now ?? Date.now;
   }
 
@@ -194,6 +234,45 @@ export class Approvals {
     all[token] = { kind: 'team', key: team.key, at: this.now(), members: team.members.map(memberOf), stats: { sharpe: team.sharpe, ret: team.ret, maxDD: team.maxDD } };
     this.save(all);
     return this.buttons(token);
+  }
+
+  /** an offer for the whole army: the same three buttons */
+  makeArmy(a) {
+    const all = this.offers();
+    const token = randomBytes(6).toString('hex');
+    all[token] = { kind: 'army', key: a.key, at: this.now(), members: a.members.map((m) => ({ ...memberOf(m), via: 'army' })) };
+    this.save(all);
+    return this.buttons(token);
+  }
+
+  /** the army, when it is ready and has changed (or a week has passed), and not all of it deployed */
+  armyDue() {
+    const a = this.armyFn();
+    if (!a?.ready) return null;
+    const sent = this.db.get('approve:armySent') ?? {};
+    if (sent.key === a.key && this.now() - sent.at < 7 * DAY) return null;
+    if (sent.at && this.now() - sent.at < DAY) return null;
+    const deployed = new Set(this.deployedFn());
+    return a.members.some((m) => !deployed.has(m.name)) ? a : null;
+  }
+
+  /** /army: the army with its buttons — or who is in so far, and what the recruits still need */
+  armyPool() {
+    const a = this.armyFn();
+    if (a?.ready) return [{ html: armyText(a, { swarm: this.swarmFn() }), keyboard: this.makeArmy(a) }];
+    const have = a?.members ?? [];
+    const recruits = this.recruitsFn() ?? [];
+    return [
+      {
+        html: card([
+          head('⚔️', 'The scalping army is forming', have.length ? `${have.length} proven scalping ${have.length === 1 ? 'strategy' : 'strategies'} so far${a && a.sharpe < 1.5 ? ` · Sharpe together ${num(a.sharpe)} (needs 1.5)` : ''}.` : 'No proven scalping strategy yet.'),
+          have.length ? section('✅ In the army', have.map((m) => `⚡ ${e(m.name.split(' · ')[0])} <i>(${tfWords(m.tfH)}${Number.isFinite(m.oos?.winRate) ? ` · wins ${Math.round(m.oos.winRate * 100)}%` : ''})</i>`)) : null,
+          recruits.length ? section('⏳ On their way', recruits.slice(0, 5).map((r) => `• ${e(r.name.split(' · ')[0])}${Number.isFinite(r.winRate) ? ` <i>(wins ${Math.round(r.winRate * 100)}%)</i>` : ''}\n      <i>needs: ${e(r.missing.join('; ') || 'time on fresh data')}</i>`)) : null,
+          section('What the army needs', bullets(['Three or more proven scalping strategies (1-, 5-, 15-minute or hourly)', 'Each significant on the unseen data (or confirmed on new coins) and proven on fresh data', 'No two moving together, and a Sharpe of 1.5+ together'])),
+          note('Leave the edge finder running on the scalping paces — the army is sent here the moment it is ready.'),
+        ]),
+      },
+    ];
   }
 
   /** an offer for one strategy (a star): the same three buttons */
@@ -263,6 +342,11 @@ export class Approvals {
   /** the messages to send now: each ready team with its buttons, and each new star */
   check() {
     const out = [];
+    const army = this.armyDue();
+    if (army) {
+      out.push({ html: armyText(army, { swarm: this.swarmFn() }), keyboard: this.makeArmy(army) });
+      this.db.set('approve:armySent', { key: army.key, at: this.now() });
+    }
     const starSent = this.db.get('approve:starSent') ?? {};
     for (const s of this.starsDue()) {
       out.push({ html: starText(s, { swarm: this.swarmFn() }), keyboard: this.makeStar(s) });
@@ -317,7 +401,7 @@ export class Approvals {
     const [, token, what] = m;
     const all = this.offers();
     const o = all[token];
-    const again = o?.kind === 'star' ? '/stars' : '/teams';
+    const again = o?.kind === 'star' ? '/stars' : o?.kind === 'army' ? '/army' : '/teams';
     if (!o) return card([head('⌛', 'That offer has lapsed'), note('Send /teams or /stars for what qualifies now.')]);
     if (o.done) return card([head('ℹ️', 'Already answered', e(o.done))]);
     if (this.now() - o.at > OFFER_TTL) return card([head('⌛', 'That offer has lapsed', 'It is more than three days old — the edge finder has moved on.'), note(`Send ${again} for what qualifies now.`)]);
@@ -328,24 +412,31 @@ export class Approvals {
     }
     // checked again now: a team's members must still be proven edges in today's pool; a star must still be proven and over 200 %
     const star = o.kind === 'star';
-    const standing = new Set(star ? (this.starsFn() ?? []).map((s) => s.id) : (this.teamsFn() ?? []).filter((t) => t.ready).flatMap((t) => t.members.map((mm) => mm.id)));
+    const isArmy = o.kind === 'army';
+    const nowArmy = isArmy ? this.armyFn() : null;
+    const standing = new Set(star ? (this.starsFn() ?? []).map((s) => s.id) : isArmy ? (nowArmy?.ready ? nowArmy.members.map((mm) => mm.id) : []) : (this.teamsFn() ?? []).filter((t) => t.ready).flatMap((t) => t.members.map((mm) => mm.id)));
     const lapsed = o.members.filter((mm) => !standing.has(mm.id));
     if (lapsed.length) {
       o.done = 'refused: no longer proven';
       this.save(all);
+      if (isArmy) return card([head('⛔', 'Not deployed', nowArmy?.ready ? 'The army has changed since this offer.' : 'The army no longer qualifies on the latest candles.'), note('Send /army for the army as it stands now.')]);
       if (star) return card([head('⛔', 'Not deployed', `<b>${e(o.members[0].name.split(' · ')[0])}</b> is no longer proven and over 200 % a year on the latest candles.`), note('Send /stars for the ones that are.')]);
       return card([head('⛔', 'Not deployed', `${lapsed.map((mm) => `<b>${e(mm.name.split(' · ')[0])}</b>`).join(', ')} ${lapsed.length === 1 ? 'is' : 'are'} no longer a proven edge, so this team no longer qualifies.`), note('Send /teams for the teams that do.')]);
     }
     const authority = what === 't' ? 'tested' : 'council';
     const deployed = new Set(this.deployedFn());
     const left = o.members.filter((mm) => !deployed.has(mm.name));
-    for (const mm of left) await this.deployFn(mm, authority);
+    // the army goes in as one: every member, the swarm's coins and a slot for each
+    let armyNote = null;
+    if (isArmy && this.armyDeployFn) armyNote = await this.armyDeployFn(authority);
+    else for (const mm of left) await this.deployFn(mm, authority);
     o.done = `deployed, ${authority === 'tested' ? 'trade as tested' : 'council decides'}`;
     this.save(all);
     const sw = this.swarmFn();
     return card([
       head('✅', 'Deployed to the crypto swarm', `Who decides: <b>${authority === 'tested' ? 'the strategy, as tested' : 'the council'}</b>`),
       section('What was deployed', o.members.map((mm) => `${C[mm.pace] ?? '•'} ${PACE[mm.pace] ?? mm.pace} — ${e(mm.name.split(' · ')[0])}${left.includes(mm) ? '' : ' <i>(already deployed)</i>'}`)),
+      armyNote ? section('⚔️ The swarm', bullets([`Trades ${e(armyNote.coins.join(', '))}`, `Up to ${armyNote.maxOpen} positions at once`])) : null,
       section('What happens now', bullets([sw?.running ? `The swarm is running (${sw.mode === 'live' ? '<b>LIVE</b>' : 'paper'}) — trades start from the next signal` : 'The swarm is <b>stopped</b> — start it in Novus Ordo for these to trade', 'Each starts on probation at ¼ size; full size after 12 live trades on track', 'Switch any of them off under DEPL'])),
     ]);
   }

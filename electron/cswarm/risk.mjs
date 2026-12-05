@@ -157,7 +157,14 @@ export function sizeTrade(o, cfg = RISK_DEFAULTS) {
     if (o.expR >= 0.3) (mult *= 1.15), notes.push('strong odds +15%');
     else if (o.expR < 0) (mult *= 0.75), notes.push('weak odds −25%');
   }
-  const riskPct = Math.max(cfg.minRiskPct, Math.min(cfg.maxRiskPct, cfg.riskPct * mult));
+  // more positions at once (a scalping army): each risks less, so all of them together never risk
+  // more than two trades did — the account's risk stays the same however many slots there are
+  const slots = Math.max(1, cfg.maxOpen ?? 2);
+  if (slots > 2) {
+    mult *= 2 / slots;
+    notes.push(`${slots} at once: ${Math.round((2 / slots) * 100)}% of the usual risk each`);
+  }
+  const riskPct = Math.max(Math.min(cfg.minRiskPct, (cfg.riskPct * 2) / slots), Math.min(cfg.maxRiskPct, cfg.riskPct * mult));
   const riskUsd = (equity * riskPct) / 100;
   let qty = riskUsd / unit;
   const lev = Math.max(1, Math.min(cfg.perCoinLeverage, o.maxLev ?? cfg.perCoinLeverage));

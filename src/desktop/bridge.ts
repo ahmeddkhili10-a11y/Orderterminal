@@ -816,6 +816,8 @@ export interface NovusApi {
       pin(id: string, on: boolean): Promise<FarmView>;
       /** the account the strategies are judged for, in dollars (and the rand it was given in) */
       account?(usd: number, zar: number | null): Promise<FarmView>;
+      /** deploy the whole scalping army: every member, the swarm's coins and a slot for each */
+      deployArmy?(authority: 'tested' | 'council'): Promise<{ added: number; members: number; coins: string[]; maxOpen: number }>;
       onState(fn: (s: FarmView) => void): () => void;
     };
   };

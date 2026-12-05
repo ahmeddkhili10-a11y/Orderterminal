@@ -228,6 +228,14 @@ export function FarmPanel({ config: c, setConfig }: PanelProps<FarmConfig>) {
       )}
       <div className="pro-scroll">
         <Status farm={farm} now={now} />
+        <ArmyBox
+          farm={farm}
+          explain={c.explain}
+          busy={busy || starting}
+          onSel={setSel}
+          onMsg={setMsg}
+          onFocus={(patch) => act(F.start(patch), "Scalping focus: the edge finder now breeds and tests only scalping strategies (1-, 5-, 15-minute and hourly) on these coins — everything it found before is kept.")}
+        />
         {c.explain && (
           <div className="farm-intro">
             Every bot is treated as curve-fitted until it proves it is not. The
@@ -1044,6 +1052,163 @@ function Blocks({ farm, explain }: { farm: FarmView; explain: boolean }) {
 }
 
 /** the team pool: up to five teams to choose from */
+/** the coins a scalping army trades on by default (the most liquid on Hyperliquid and Binance) */
+const ARMY_COINS = ["BTC", "ETH", "SOL", "BNB", "XRP", "DOGE", "AVAX", "LINK"];
+const SCALP_STYLES: StyleId[] = ["scalp1", "scalp5", "scalp15", "scalp"];
+const tfOf = (tfH: number) => (tfH <= 1 / 60 + 1e-9 ? "1m" : tfH <= 1 / 12 + 1e-9 ? "5m" : tfH <= 0.25 + 1e-9 ? "15m" : tfH <= 1 ? "1h" : `${tfH}h`);
+
+/**
+ * The scalping army: proven scalping strategies that fit into each other (none moving with
+ * another), each on its own coins, deployed together and run by the swarm at the same time.
+ * While it forms: who is in so far, and the recruits on their way with what each still needs.
+ */
+function ArmyBox({ farm, explain, busy, onSel, onMsg, onFocus }: { farm: FarmView; explain: boolean; busy: boolean; onSel: (id: string) => void; onMsg: (m: string) => void; onFocus: (patch: Partial<FarmView["cfg"]>) => void }) {
+  const a = farm.army ?? null;
+  const recruits = farm.armyRecruits ?? [];
+  const deployed = useLab((st) => st.status?.deployed ?? []);
+  const [working, setWorking] = useState(false);
+  const focused = farm.cfg.styles.every((x) => SCALP_STYLES.includes(x));
+  const left = a ? a.members.filter((m) => !deployed.some((d) => d.name === m.name)) : [];
+  const deploy = async (authority: "tested" | "council") => {
+    const F = desktop?.lab?.farm;
+    if (!a || !F?.deployArmy) return;
+    if (!confirm(`Deploy the scalping army to the crypto swarm?\n\n${a.members.map((m) => `• ${m.name}`).join("\n")}\n\nThe swarm then trades ${a.coins.slice(0, 8).join(", ")} with up to ${Math.min(8, a.members.length)} positions at once — each risking less, so the account's risk stays what it was. Each member starts on probation at ¼ size. ${authority === "tested" ? "Each trades as tested (only Guardian and Risk can stop a trade)." : "The council can block a signal it disagrees with."}`)) return;
+    setWorking(true);
+    try {
+      const r = await F.deployArmy(authority);
+      onMsg(`The scalping army is deployed: ${r.added} new of ${r.members} members. The swarm trades ${r.coins.join(", ")}, up to ${r.maxOpen} positions at once.`);
+    } catch (e) {
+      onMsg(String((e as Error)?.message ?? e));
+    } finally {
+      setWorking(false);
+    }
+  };
+  return (
+    <div className="farm-army" data-army={a ? (a.ready ? "ready" : "forming") : "none"}>
+      <div className="pro-section farm-board-head">
+        <span>⚔️ THE SCALPING ARMY — PROVEN SCALPERS THAT TRADE TOGETHER, AS ONE UNIT, ON MANY COINS AT ONCE</span>
+        <span className="muted">
+          {a ? `${a.members.length} member${a.members.length === 1 ? "" : "s"} · ${a.coins.length} coins` : "forming"}{" "}
+          <button
+            className={`chip ${focused ? "active" : ""}`}
+            disabled={busy || focused}
+            data-army-focus
+            title="Point the whole edge finder at scalping: it breeds and tests only 1-, 5-, 15-minute and hourly scalping strategies, on up to eight of the most liquid coins. What it found before is kept."
+            onClick={() => onFocus({ styles: SCALP_STYLES, coins: [...new Set([...farm.cfg.coins, ...ARMY_COINS])].slice(0, 8) })}
+          >
+            {focused ? "⚡ Scalping focus on" : "⚡ Scalping focus"}
+          </button>
+        </span>
+      </div>
+      {explain && (
+        <div className="lab-line muted">
+          The edge finder picks scalping strategies one by one, best first — the steadiest on data they never saw, a high win rate counting in — and lets each next one in only if it does not move with any member already in and the army is at least as strong with it. Each member keeps its own coins, so they trade different markets at the same time; each carries the same share of the risk. Only proven edges join: significant on the unseen data (or confirmed on new coins) and proven on fresh data. Every entry is timed by the Microstructure agent.
+        </div>
+      )}
+      {a ? (
+        <>
+          <div className="farm-team-stats">
+            <div>
+              <small>TOGETHER · SHARPE</small>
+              <b className={`mono ${a.sharpe >= 1.5 ? "up" : ""}`}>{num(a.sharpe)}</b>
+              <span className="muted">best member alone {num(a.solo.sharpe)}</span>
+            </div>
+            <div>
+              <small>A YEAR · 1×</small>
+              <b className={`mono ${a.ret >= 0 ? "up" : "down"}`}>{pct(a.ret, 0)}</b>
+              <span className="muted">worst drop {pct(-a.maxDD)}</span>
+            </div>
+            <div>
+              <small>WIN RATE</small>
+              <b className="mono">{a.winRate === null ? "—" : pct(a.winRate, 0)}</b>
+              <span className="muted">of all their trades on unseen data</span>
+            </div>
+            <div>
+              <small>TRADES A DAY</small>
+              <b className="mono">{a.perDay === null ? "—" : num(a.perDay, a.perDay < 10 ? 1 : 0)}</b>
+              <span className="muted">all members · {a.coins.join(" ")}</span>
+            </div>
+            <div>
+              <small>MOVE TOGETHER</small>
+              <b className="mono">{num(a.corr)}</b>
+              <span className="muted">average correlation · {int(a.days)} days</span>
+            </div>
+          </div>
+          <table className="pro-table compact farm-team-table" data-army-members>
+            <thead>
+              <tr>
+                <th className="l">MEMBER</th>
+                <th className="l">CANDLES</th>
+                <th className="l">COINS</th>
+                <th title="Share of its trades on the unseen data that made money, after costs">WIN RATE</th>
+                <th title="Its share of the army's risk: inverse volatility, so each member carries the same risk">SHARE OF RISK</th>
+                <th title="Its record on fresh data: the vault and the candles since it was found">FRESH DATA</th>
+                <th className="l">STAGE</th>
+              </tr>
+            </thead>
+            <tbody>
+              {a.members.map((m) => (
+                <tr key={m.id} onClick={() => onSel(m.id)} data-member={m.id}>
+                  <td className="l b farm-name" title={m.name}>
+                    {m.name.split(" · ").slice(0, 2).join(" · ")}
+                    {deployed.some((d) => d.name === m.name) ? <span className="up"> · ✓ deployed</span> : null}
+                  </td>
+                  <td className="l muted">{tfOf(m.tfH)}</td>
+                  <td className="l muted">{(m.coins ?? []).join(" ")}</td>
+                  <td className="mono">{Number.isFinite(m.oos?.winRate) ? `${pct(m.oos.winRate!, 0)} · ${m.oos.trades} tr` : "—"}</td>
+                  <td className="mono">{pct(m.weight, 0)}</td>
+                  <td className="mono">{m.fresh ? `${pct(m.fresh.ret)} · ${m.fresh.trades} tr` : "—"}</td>
+                  <td className={`l ${STAGE_TONE[m.stage] ?? ""}`}>{LADDER.find((l) => l.id === m.stage)?.name ?? m.stage}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {a.ready ? (
+            <div className="farm-army-go">
+              {left.length ? (
+                <>
+                  <button className="btn bb2-primary" disabled={working || busy} data-army-deploy onClick={() => void deploy("tested")}>
+                    ⚔️ Deploy the army · trade as tested
+                  </button>
+                  <button className="btn" disabled={working || busy} onClick={() => void deploy("council")}>
+                    Deploy · council decides
+                  </button>
+                  <span className="muted">
+                    up to {Math.min(8, a.members.length)} positions at once, each risking {pct(2 / Math.max(2, Math.min(8, a.members.length)), 0)} of the usual — the account's risk stays what it was
+                  </span>
+                </>
+              ) : (
+                <span className="up">✓ The whole army is deployed — it trades when the swarm runs.</span>
+              )}
+            </div>
+          ) : (
+            <div className="lab-line muted">
+              Forming: {a.members.length < 3 ? `${a.members.length} of 3 members needed` : `Sharpe together ${num(a.sharpe)} (needs 1.5)`}
+              {a.members.some((m) => !m.card?.fit?.fits) ? " · a member does not fit the account yet" : ""} — it is offered on your phone (/army) the moment it is ready.
+            </div>
+          )}
+        </>
+      ) : (
+        <div className="lab-line muted farm-none">
+          No proven scalping strategy yet.{" "}
+          {focused ? "The edge finder is breeding scalpers only — leave it running." : "Press ⚡ Scalping focus to point the whole edge finder at scalping."}
+        </div>
+      )}
+      {recruits.length > 0 && (
+        <div className="farm-army-recruits" data-army-recruits>
+          <small className="muted">ON THEIR WAY</small>
+          {recruits.slice(0, 5).map((r) => (
+            <div key={r.id} className="lab-line" onClick={() => onSel(r.id)}>
+              <b>{r.name.split(" · ")[0]}</b> <span className="muted">· {paceOf(r.style)} · {LADDER.find((l) => l.id === r.stage)?.name ?? r.stage}{Number.isFinite(r.winRate) ? ` · wins ${pct(r.winRate!, 0)}` : ""}</span>
+              <div className="muted">needs: {r.missing.join("; ") || "time on fresh data"}</div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function TeamPoolView({
   teams,
   explain,

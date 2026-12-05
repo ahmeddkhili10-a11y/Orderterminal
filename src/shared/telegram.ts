@@ -182,6 +182,7 @@ export const HELP_TEXT = [
   '',
   '<b>🔬 The edge finder</b>',
   '/stars — proven strategies over 200 % a year, to deploy',
+  '/army — the scalping army: proven scalpers that trade together, to deploy as one',
   '/teams — proven teams of three, to deploy',
   '',
   '<b>📡 Market</b>',

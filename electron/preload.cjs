@@ -93,6 +93,7 @@ contextBridge.exposeInMainWorld('novus', {
       stop: () => call('lab:farm-stop'),
       pin: (id, on) => call('lab:farm-pin', id, on),
       account: (usd, zar) => call('lab:farm-account', usd, zar),
+      deployArmy: (authority) => call('lab:army-deploy', authority),
       onState: (fn) => listen(labListeners.farm, fn),
     },
   },

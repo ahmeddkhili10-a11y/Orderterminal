@@ -6,7 +6,7 @@ import { drawdownR, healthOf, strategyHealth, worsened } from './health.mjs';
 import { rateOn, ratesFromChart, taxCsv, taxYearOf, taxYearRange } from './tax.mjs';
 import { backText, clearedText, dailyText, problemsOf, weeklyText } from './reports.mjs';
 import { Care, localDay } from './care.mjs';
-import { Approvals, starText, teamText } from './approve.mjs';
+import { Approvals, armyText, starText, teamText } from './approve.mjs';
 import { Probation } from './probation.mjs';
 import { Retuner } from './retune.mjs';
 import { Remote } from './remote.mjs';
@@ -631,5 +631,48 @@ describe('win rates on the phone', () => {
     expect(th).toMatch(/Win rate[^\n]*70% of 42/);
     // a strategy without a win rate on record (saved by an older version) is shown without the row, never as 0 %
     expect(starText({ ...star, oos: { ...star.oos, winRate: undefined } })).not.toMatch(/Win rate/);
+  });
+});
+
+describe('the scalping army on the phone', () => {
+  const member = (id, i) => ({ id, name: `Scalper ${id} · x`, pace: 'scalp', fresh: { trades: 30, ret: 0.04, maxDD: 0.02 }, weight: 1 / 4, sharpe: 2, flow: {}, tfH: [1 / 60, 1 / 12, 0.25, 1][i], coins: [['BTC'], ['ETH'], ['SOL', 'XRP'], ['DOGE']][i], stage: 'proven', sig: true, oos: { sharpe: 2.5, t: 3, trades: 100, winRate: 0.6 }, dsr: 0.9 });
+  const army = (ids = ['a', 'b', 'c', 'd']) => ({ key: ids.join('+'), ready: true, members: ids.map(member), sharpe: 2.8, maxDD: 0.04, ret: 1.6, corr: 0.12, days: 120, winRate: 0.6, perDay: 14.2, coins: ['BTC', 'ETH', 'SOL', 'XRP', 'DOGE'], solo: { name: 'a', sharpe: 2.2, maxDD: 0.05 } });
+
+  it('its card: together, every member with its candles, coins and win rate, and what deploying does to the risk', () => {
+    const html = armyText(army());
+    expect(html).toMatch(/The scalping army is ready/);
+    expect(html).toMatch(/4 proven scalping strategies on 5 coins/);
+    expect(html).toMatch(/Win rate +60%/);
+    expect(html).toMatch(/Trades a day +≈ 14/);
+    expect(html).toMatch(/1-minute · BTC · 25% of the risk · wins 60% of 100/);
+    expect(html).toMatch(/Up to 4 positions at once — each risks 50% of the usual, so the account's risk stays what it was/);
+  });
+
+  it('offered once with buttons; a tap deploys the whole army in one go; a changed army is refused', async () => {
+    const db = new Map();
+    let a = army();
+    const calls = [];
+    const ap = new Approvals({ db: { get: (k) => db.get(k), set: (k, v) => db.set(k, v) }, teams: () => [], deployed: () => [], deploy: async () => calls.push('one'), army: () => a, deployArmy: async (auth) => (calls.push(`army:${auth}`), { coins: ['BTC', 'ETH'], maxOpen: 4 }), swarm: () => ({ running: true, mode: 'paper' }), now: () => 1_000_000 });
+    const out = ap.check();
+    expect(out[0].html).toMatch(/scalping army is ready/);
+    expect(ap.check().filter((x) => /scalping army/.test(x.html))).toEqual([]);
+    const token = /nd:([0-9a-f]{12}):t/.exec(JSON.stringify(out[0].keyboard))[1];
+    const done = await ap.tap(`nd:${token}:t`);
+    expect(calls).toEqual(['army:tested']);
+    expect(done).toMatch(/Deployed to the crypto swarm[\s\S]*Up to 4 positions at once/);
+    // the army changed after an offer: that offer is refused, /army shows the army as it is now
+    const out2 = ap.armyPool();
+    const t2 = /nd:([0-9a-f]{12}):c/.exec(JSON.stringify(out2[0].keyboard))[1];
+    a = army(['a', 'b', 'e']);
+    expect(await ap.tap(`nd:${t2}:c`)).toMatch(/The army has changed since this offer/);
+  });
+
+  it('/army while it forms: who is in, and what the recruits still need', () => {
+    const ap = new Approvals({ db: { get: () => undefined, set: () => {} }, teams: () => [], deployed: () => [], deploy: async () => {}, army: () => ({ ...army(['a', 'b']), ready: false, sharpe: 1.1 }), recruits: () => [{ id: 'r', name: 'VWAP band · r', style: 'scalp5', coins: ['BTC'], stage: 'proving', winRate: 0.66, trades: 90, missing: ['12 of 25 fresh-data trades'] }] });
+    const [msg] = ap.armyPool();
+    expect(msg.keyboard).toBeUndefined();
+    expect(msg.html).toMatch(/The scalping army is forming/);
+    expect(msg.html).toMatch(/2 proven scalping strategies so far · Sharpe together 1\.10 \(needs 1\.5\)/);
+    expect(msg.html).toMatch(/VWAP band <i>\(wins 66%\)<\/i>[\s\S]*needs: 12 of 25 fresh-data trades/);
   });
 });

@@ -558,6 +558,74 @@ describe('significance allows for every bot tried', () => {
     expect(farm.teams(true)).toEqual([]);
   });
 
+  it('the scalping army: proven scalpers that fit into each other — the best first, never two that move as one, read over every day any of them traded', () => {
+    const g = gauss(rngOf(11));
+    const series = (mu: number, sd: number, n = 120) => {
+      const e = Array.from({ length: n }, () => g());
+      const m = e.reduce((a, b) => a + b, 0) / e.length;
+      return e.map((x) => mu + sd * (x - m));
+    };
+    const farm = new Farm({ coins: ['BTC'], styles: ['scalp1', 'scalp5', 'scalp15', 'scalp'] }, { seed: 1 });
+    const S1 = series(0.003, 0.01);
+    let k = 0;
+    const scalper = (id: string, style: Survivor['style'], r: number[], win: number, extra: Partial<Survivor> = {}, d0 = 20_000) =>
+      fake(id, 3, [['tsmom', 'macd', 'zrev', 'donchian', 'rsi2', 'kalman', 'ou', 'ofi'][k++ % 8]], {
+        style,
+        tfH: style === 'scalp1' ? 1 / 60 : style === 'scalp5' ? 1 / 12 : style === 'scalp15' ? 0.25 : 1,
+        coins: [['BTC', 'ETH'], ['SOL'], ['XRP', 'DOGE'], ['BNB'], ['AVAX'], ['LINK']][k % 6],
+        oos: { sharpe: 3, trades: 100 + k, t: 3, maxDD: 0.05, winRate: win } as Survivor['oos'],
+        daily: { d0, r: r.slice(0, 80) },
+        forward: { bars: 60, trades: 30, ret: 0.05, sharpe: 2, maxDD: 0.02, days: 40, daily: { d0: d0 + 80, r: r.slice(80) } },
+        stage: 'proven',
+        score: 2,
+        ...extra,
+      });
+    farm.survivors = [
+      scalper('a1', 'scalp1', S1, 0.62),
+      scalper('a2', 'scalp5', series(0.0025, 0.012), 0.58),
+      scalper('a3', 'scalp15', series(0.002, 0.011), 0.55),
+      // a 5-minute scalper on a later stretch of days: the army is read over every day any member traded
+      scalper('a4', 'scalp5', series(0.0022, 0.01), 0.6, {}, 20_040),
+      // moves with a1: never both
+      scalper('twin', 'scalp1', S1.map((x) => x * 1.01 + 0.00001 * g()), 0.61),
+      // not proven yet: a recruit
+      scalper('r1', 'scalp5', series(0.002, 0.01), 0.7, { stage: 'proving', forward: { bars: 20, trades: 12, ret: 0.02, sharpe: 1.2, maxDD: 0.01, days: 10 } }),
+      // not a scalper
+      scalper('i1', 'intraday', series(0.004, 0.01), 0.5),
+    ];
+    const a = farm.army(true)!;
+    const ids = a.members.map((m) => m.id);
+    expect(ids.length).toBeGreaterThanOrEqual(3);
+    expect(ids).not.toContain('i1');
+    expect(ids).not.toContain('r1');
+    expect(ids.includes('a1') && ids.includes('twin')).toBe(false);
+    expect(ids[0]).toBe('a1');
+    expect(a.members.every((m) => m.pace === 'scalp')).toBe(true);
+    expect(a.members.reduce((x, m) => x + m.weight, 0)).toBeCloseTo(1, 6);
+    // every day any member traded (a4 runs 40 days later than the rest)
+    expect(a.days).toBe(160);
+    // the army's win rate: every member's trades counted
+    const ms = farm.survivors.filter((x) => ids.includes(x.id));
+    const want = ms.reduce((x, m) => x + m.oos.winRate * m.oos.trades, 0) / ms.reduce((x, m) => x + m.oos.trades, 0);
+    expect(a.winRate).toBeCloseTo(want, 6);
+    expect(a.coins.length).toBeGreaterThan(2);
+    expect(a.corr).toBeLessThan(0.6);
+    expect(a.sharpe).toBeGreaterThan(1.5);
+    expect(a.ready).toBe(true);
+    // on the screen, with the recruits and what they still need
+    const st = farm.state(false);
+    expect(st.army!.key).toBe(a.key);
+    expect(st.armyRecruits!.map((r) => r.id)).toEqual(['r1']);
+    expect(st.armyRecruits![0].missing.join()).toMatch(/12 of 25 fresh-data trades/);
+    // fewer than three proven scalpers: forming, not ready
+    farm.survivors = farm.survivors.filter((x) => ['a1', 'a2', 'i1'].includes(x.id));
+    const small = farm.army(true)!;
+    expect(small.members.length).toBe(2);
+    expect(small.ready).toBe(false);
+    farm.survivors = farm.survivors.filter((x) => x.id === 'i1');
+    expect(farm.army(true)).toBeNull();
+  });
+
   it('two strategies with the same result are one, whatever their blocks are called; a kept one never goes', () => {
     const farm = new Farm({ coins: ['BTC'], styles: ['intraday'] }, { seed: 1 });
     const oos = { sharpe: 2.67, trades: 40, t: 3, maxDD: 0.008, totalReturn: 0.09 } as Survivor['oos'];

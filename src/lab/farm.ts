@@ -375,6 +375,10 @@ export interface FarmState {
   teams?: Team[];
   /** while a pace has no proven edge, how close its best candidate is */
   teamWait?: TeamWait[];
+  /** the scalping army: proven scalping strategies that run together as one unit */
+  army?: Army | null;
+  /** scalping strategies on their way to the army */
+  armyRecruits?: ArmyRecruit[];
   /** the strategies you chose to keep (never dropped, whatever happens) */
   kept?: Survivor[];
   /** proven on fresh data and over 200 % a year (at 1× or sized up): each is offered on the phone to deploy on its own */
@@ -465,6 +469,45 @@ export interface Team {
   days: number;
   /** the best member alone over the same days */
   solo: { name: string; sharpe: number; maxDD: number };
+}
+
+/**
+ * The scalping army: many proven scalping strategies that fit into each other — each on its own
+ * coins, none moving with another — run by the swarm at the same time as one unit.
+ */
+export interface Army {
+  /** the members' ids, joined: the same army keeps the same key */
+  key: string;
+  /** three members or more, strong together (Sharpe 1.5+), every member fitting the account */
+  ready: boolean;
+  members: Team["members"];
+  /** together, every member at its share of the risk, over every day any of them traded */
+  sharpe: number;
+  maxDD: number;
+  ret: number;
+  /** the average correlation between members, on the days both traded */
+  corr: number;
+  days: number;
+  /** share of all their trades on the unseen data that made money (each member's trades counted) */
+  winRate: number | null;
+  /** about how many trades a day, all members together */
+  perDay: number | null;
+  /** every coin the army trades */
+  coins: string[];
+  /** the best member alone */
+  solo: { name: string; sharpe: number; maxDD: number };
+}
+
+/** a scalping strategy on its way to the army, and what it still needs */
+export interface ArmyRecruit {
+  id: string;
+  name: string;
+  style: StyleId;
+  coins: string[];
+  stage: Ladder;
+  winRate?: number;
+  trades: number;
+  missing: string[];
 }
 
 /** a pace waiting for a proven edge */
@@ -2318,15 +2361,183 @@ export class Farm {
         .filter((x) => !provenEdge(x))
         .sort((a, b) => STAGE_RANK[b.stage] - STAGE_RANK[a.stage] || (b.forward?.trades ?? 0) - (a.forward?.trades ?? 0) || b.score - a.score)[0];
       const f = next?.forward;
-      const missing: string[] = [];
-      if (next) {
-        if (!next.sig && !next.confirmed) missing.push(next.confirm ? "not significant, and not confirmed on new coins" : "not yet significant on the unseen data (it is re-tested on new coins once proven)");
-        if (!f || f.trades < PROVEN_TRADES) missing.push(`${f?.trades ?? 0} of ${PROVEN_TRADES} fresh-data trades`);
-        else if (!(f.ret > 0)) missing.push("not in profit on fresh data");
-        else if (next.stage !== "proven") missing.push(`fresh-data Sharpe ${f.sharpe.toFixed(2)} (needs 0.75)`);
-      }
+      const missing = next ? this.missingOf(next) : [];
       return { pace: pid, proven, best: next ? { name: next.name, trades: f?.trades ?? 0, ret: f?.ret ?? 0, missing } : null };
     });
+  }
+
+  /** what a strategy still lacks to count as a proven edge */
+  missingOf(next: Survivor): string[] {
+    const f = next.forward;
+    const missing: string[] = [];
+    if (!next.sig && !next.confirmed) missing.push(next.confirm ? "not significant, and not confirmed on new coins" : "not yet significant on the unseen data (it is re-tested on new coins once proven)");
+    if (!f || f.trades < PROVEN_TRADES) missing.push(`${f?.trades ?? 0} of ${PROVEN_TRADES} fresh-data trades`);
+    else if (!(f.ret > 0)) missing.push("not in profit on fresh data");
+    else if (next.stage !== "proven") missing.push(`fresh-data Sharpe ${f.sharpe.toFixed(2)} (needs 0.75)`);
+    return missing;
+  }
+
+  /**
+   * The scalping army: up to eight proven scalping strategies (1-, 5- and 15-minute and hourly
+   * scalps) that fit into each other, run by the swarm at the same time, each on its own coins.
+   *
+   * Picked one by one, best first — the best being the steadiest on data it never saw, with its
+   * win rate counting in (a strategy that wins more often makes a smoother army) and fresh-data
+   * profit a plus. Each next recruit joins only if it does not move with any member already in
+   * (correlation under 0.6 on the days both traded) and the army is at least as strong with it
+   * (its Sharpe does not fall more than 5 %). Members are weighted by inverse volatility, so each
+   * carries the same risk. Scalpers trade on different days and have shorter histories than the
+   * slower paces, so the army is read over every day any member traded (a day without a trade
+   * counts as nothing), not only the days all of them did. A member of the last army keeps its
+   * place unless clearly beaten, so the army holds still.
+   */
+  army(fresh = false): Army | null {
+    const t = this.now();
+    if (!fresh && this.armyAt && t - this.armyAt < 180_000 && t >= this.armyAt) return this.armyCache;
+    this.armyAt = t || 1;
+    const MAX = 8;
+    const dayMap = (x: Survivor) => {
+      const m = new Map<number, number>();
+      for (const d of [x.daily, x.forward?.daily]) if (d) d.r.forEach((r, i) => m.set(d.d0 + i, (m.get(d.d0 + i) ?? 0) + r));
+      return m;
+    };
+    const was = new Set(this.armyIds);
+    const quality = (x: Survivor) => Math.max(0, x.oos.sharpe) * (0.5 + (Number.isFinite(x.oos.winRate) ? x.oos.winRate : 0.5)) * (x.forward && x.forward.ret > 0 ? 1.1 : 1) * (was.has(x.id) ? 1.1 : 1);
+    const cands = this.survivors
+      .filter((x) => paceIdOf(x.style) === "scalp" && provenEdge(x) && (x.daily || x.forward?.daily))
+      .sort((a, b) => quality(b) - quality(a))
+      .slice(0, 40);
+    const maps = new Map(cands.map((x) => [x.id, dayMap(x)]));
+    const mean = (x: number[]) => (x.length ? x.reduce((p, q) => p + q, 0) / x.length : 0);
+    const sdOf = (x: number[]) => {
+      const m = mean(x);
+      return Math.sqrt(mean(x.map((v) => (v - m) ** 2)));
+    };
+    const ddOf = (rs: number[]) => {
+      let e = 1;
+      let pk = 1;
+      let d = 0;
+      for (const r of rs) {
+        e *= 1 + r;
+        pk = Math.max(pk, e);
+        d = Math.max(d, 1 - e / pk);
+      }
+      return d;
+    };
+    /** the correlation of two members on the days both traded (none shared: they cannot move together) */
+    const corrOf = (a: Map<number, number>, b: Map<number, number>) => {
+      const xs: number[] = [];
+      const ys: number[] = [];
+      for (const [d, v] of a) if (b.has(d)) (xs.push(v), ys.push(b.get(d)!));
+      if (xs.length < 10) return 0;
+      const mx = mean(xs);
+      const my = mean(ys);
+      let sxy = 0;
+      let sxx = 0;
+      let syy = 0;
+      for (let i = 0; i < xs.length; i++) {
+        sxy += (xs[i] - mx) * (ys[i] - my);
+        sxx += (xs[i] - mx) ** 2;
+        syy += (ys[i] - my) ** 2;
+      }
+      return sxx > 0 && syy > 0 ? sxy / Math.sqrt(sxx * syy) : 0;
+    };
+    const read = (ms: Survivor[]) => {
+      const mp = ms.map((m) => maps.get(m.id)!);
+      let a = Infinity;
+      let b = -Infinity;
+      for (const m of mp) for (const d of m.keys()) (a = Math.min(a, d)), (b = Math.max(b, d));
+      if (!(b - a + 1 >= 20)) return null;
+      const xs = mp.map((m) => Array.from({ length: b - a + 1 }, (_, i) => m.get(a + i) ?? 0));
+      const sds = xs.map(sdOf);
+      if (sds.some((v) => !(v > 0))) return null;
+      const iv = sds.map((v) => 1 / v);
+      const tot = iv.reduce((p, q) => p + q, 0);
+      const w = iv.map((v) => v / tot);
+      const port = xs[0].map((_, i) => xs.reduce((p, x, k) => p + w[k] * x[i], 0));
+      const sd = sdOf(port);
+      const each = xs.map((x, k) => ({ sharpe: (mean(x) / sds[k]) * Math.sqrt(365), maxDD: ddOf(x) }));
+      let cs = 0;
+      let ck = 0;
+      let worst = -1;
+      for (let i = 0; i < mp.length; i++)
+        for (let j = i + 1; j < mp.length; j++) {
+          const c = corrOf(mp[i], mp[j]);
+          worst = Math.max(worst, c);
+          cs += c;
+          ck++;
+        }
+      return { w, port, each, sharpe: sd > 0 ? (mean(port) / sd) * Math.sqrt(365) : 0, corr: ck ? cs / ck : 0, worst };
+    };
+    let chosen: Survivor[] = [];
+    let best: NonNullable<ReturnType<typeof read>> | null = null;
+    for (const c of cands) {
+      if (chosen.length >= MAX) break;
+      const next = [...chosen, c];
+      const r = read(next);
+      if (!r) continue;
+      if (chosen.length && (r.worst >= 0.6 || r.sharpe < (best?.sharpe ?? 0) * 0.95)) continue;
+      chosen = next;
+      best = r;
+    }
+    if (!chosen.length || !best) {
+      this.armyIds = [];
+      this.armyCache = null;
+      return null;
+    }
+    const top = best.each.reduce((p, e, i) => (e.sharpe > best!.each[p].sharpe ? i : p), 0);
+    const trades = chosen.reduce((p, m) => p + (m.oos.trades ?? 0), 0);
+    const won = chosen.reduce((p, m) => p + (Number.isFinite(m.oos.winRate) ? m.oos.winRate * (m.oos.trades ?? 0) : 0), 0);
+    const counted = chosen.reduce((p, m) => p + (Number.isFinite(m.oos.winRate) ? m.oos.trades ?? 0 : 0), 0);
+    const perDays = chosen.map((m) => {
+      const c = deployCard(m, this.fitOf(m));
+      return Number.isFinite(c?.perWeek) ? c!.perWeek! / 7 : null;
+    });
+    const army: Army = {
+      key: chosen.map((m) => m.id).join("+"),
+      ready: chosen.length >= 3 && best.sharpe >= 1.5 && chosen.every((m) => this.fitsAccount(m)),
+      members: chosen.map((m, i) => ({
+        id: m.id,
+        name: m.name,
+        pace: paceIdOf(m.style),
+        fresh: m.forward ? { trades: m.forward.trades, ret: m.forward.ret, maxDD: m.forward.maxDD } : null,
+        weight: best!.w[i],
+        sharpe: best!.each[i].sharpe,
+        flow: m.flow,
+        tfH: m.tfH,
+        coins: m.coins,
+        stage: m.stage,
+        sig: m.sig,
+        oos: { sharpe: m.oos.sharpe, t: m.oos.t, trades: m.oos.trades, winRate: m.oos.winRate, avgR: m.oos.avgR, bars: m.oos.bars, maxDD: m.oos.maxDD },
+        dsr: m.dsr,
+        card: deployCard(m, this.fitOf(m)),
+        confirmed: m.confirmed,
+      })),
+      sharpe: best.sharpe,
+      maxDD: ddOf(best.port),
+      ret: mean(best.port) * 365,
+      corr: best.corr,
+      days: best.port.length,
+      winRate: counted ? won / counted : null,
+      perDay: perDays.some((v) => v !== null) ? perDays.reduce<number>((p, v) => p + (v ?? 0), 0) : trades ? trades / Math.max(1, best.port.length) : null,
+      coins: [...new Set(chosen.flatMap((m) => m.coins))],
+      solo: { name: chosen[top].name, sharpe: best.each[top].sharpe, maxDD: best.each[top].maxDD },
+    };
+    this.armyIds = chosen.map((m) => m.id);
+    this.armyCache = army;
+    return army;
+  }
+  private armyAt = 0;
+  private armyCache: Army | null = null;
+  private armyIds: string[] = [];
+
+  /** the scalping strategies closest to joining the army, and what each still needs */
+  armyRecruits(): ArmyRecruit[] {
+    return this.survivors
+      .filter((x) => paceIdOf(x.style) === "scalp" && !provenEdge(x) && x.stage !== "faded")
+      .sort((a, b) => STAGE_RANK[b.stage] - STAGE_RANK[a.stage] || (b.forward?.trades ?? 0) - (a.forward?.trades ?? 0) || b.score - a.score)
+      .slice(0, 6)
+      .map((x) => ({ id: x.id, name: x.name, style: x.style, coins: x.coins, stage: x.stage, winRate: x.oos.winRate, trades: x.oos.trades, missing: this.missingOf(x) }));
   }
 
   /** the stars: proven on fresh data and over 200 % a year — the best first (at most ten) */
@@ -2570,6 +2781,8 @@ export class Farm {
       team: this.team(),
       teams: this.teams(),
       teamWait: this.teamWait(),
+      army: this.army(),
+      armyRecruits: this.armyRecruits(),
       kept: this.survivors.filter((x) => this.pinned.has(x.id)).map((x) => lite(x, this.fitOf(x))),
       stars: this.stars().map((x) => lite(x, this.fitOf(x))),
       starsHeld: this.survivors

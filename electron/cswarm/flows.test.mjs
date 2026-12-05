@@ -48,3 +48,19 @@ describe('the risk record moves with the money, never counting it twice', () => 
     expect(after.start).toBe(70);
   });
 });
+
+describe('an army of positions at once never raises the account’s risk', () => {
+  it('with more slots, each trade risks less: all of them together risk what two trades did', async () => {
+    const { sizeTrade } = await import('./risk.mjs');
+    const book = newBook(1000, T);
+    const base = { price: 100, stop: 99, side: 'buy', equity: 1000, book };
+    const two = sizeTrade(base, { ...RISK_DEFAULTS, maxOpen: 2 });
+    const eight = sizeTrade(base, { ...RISK_DEFAULTS, maxOpen: 8 });
+    // $10 at risk a trade with two slots (1 %); a quarter of that with eight — $20 at most either way
+    expect(two.riskUsd).toBeCloseTo(10, 6);
+    expect(eight.riskUsd).toBeCloseTo(2.5, 6);
+    expect(eight.why).toMatch(/8 at once: 25% of the usual risk each/);
+    expect(8 * eight.riskUsd).toBeCloseTo(2 * two.riskUsd, 6);
+    expect(two.why).not.toMatch(/at once/);
+  });
+});
