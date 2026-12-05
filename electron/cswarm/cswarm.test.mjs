@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CryptoSwarm, labBarsFor, mergeCfg, symbolFor } from './cswarm.mjs';
+import { newBook, riskGate, RISK_DEFAULTS } from './risk.mjs';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -370,5 +371,75 @@ describe('live: the swarm’s record checked against the exchange', () => {
     sw.inFlight = true;
     expect(await sw.reconcileLive()).toEqual([]);
     expect(sw.ccxt.positionContracts).not.toHaveBeenCalled();
+  });
+});
+
+describe('live: money you move in or out is never taken for a gain or a loss', () => {
+  it("a withdrawal on Hyperliquid's record moves the risk record once — the Guardian does not stop the swarm over it", async () => {
+    const now = Date.UTC(2026, 11, 5, 15);
+    const ex = fakeExchange(now);
+    let balance = 100;
+    const flows = [];
+    ex.ccxt.accountBalance = vi.fn(async () => balance);
+    ex.ccxt.transfers = vi.fn(async () => flows);
+    const db = memDb();
+    sw = new CryptoSwarm({ ccxt: ex.ccxt, db, now: () => now });
+    sw.setConfig({ coins: ['BTC'], agents: { auction: false, trend: false, lab: false } });
+    sw.mode = 'live';
+    sw.secretId = 'k';
+    sw.liveBook = newBook(100, now - 6 * 3_600_000);
+    await sw.refreshEquity();
+    expect(sw.liveEquity).toBe(100);
+    // you take $30 out; an open trade does not stop it being seen
+    balance = 70;
+    flows.push({ id: 'w1', t: now - 60_000, usd: -30, kind: 'withdrawal' });
+    sw.positions.push({ id: 'p', mode: 'live', coin: 'BTC', symbol: 'BTC/USDC:USDC', side: 'buy', qty: 0.001, amount: 0.001, entry: 100, stop: 90, target: 120, openedAt: now - 3_600_000 });
+    await sw.refreshEquity();
+    expect(sw.liveEquity).toBe(70);
+    expect(sw.liveBook).toMatchObject({ start: 70, dayStart: 70 });
+    expect(riskGate(sw.liveBook, 70, 0, RISK_DEFAULTS, now)).toBeNull();
+    expect(sw.lines.some((l) => /withdrawal of \$30\.00 on the exchange .* money moved, not a loss/.test(l.text))).toBe(true);
+    // asked again: the same withdrawal is not counted twice
+    await sw.refreshEquity();
+    expect(sw.liveBook.dayStart).toBe(70);
+    expect(ex.ccxt.transfers.mock.calls.at(-1)[1]).toBeGreaterThan(now - 15 * 60_000);
+  });
+
+  it('an exchange without such a record: a balance change no trade explains is still taken for money moved (smaller ones now too)', async () => {
+    const now = Date.UTC(2026, 11, 5, 15);
+    const ex = fakeExchange(now);
+    let balance = 100;
+    ex.ccxt.accountBalance = vi.fn(async () => balance);
+    ex.ccxt.transfers = vi.fn(async () => null);
+    sw = new CryptoSwarm({ ccxt: ex.ccxt, db: memDb(), now: () => now });
+    sw.setConfig({ coins: ['BTC'], agents: { auction: false, trend: false, lab: false } });
+    sw.mode = 'live';
+    sw.secretId = 'k';
+    sw.liveBook = newBook(100, now - 6 * 3_600_000);
+    await sw.refreshEquity();
+    balance = 97;
+    await sw.refreshEquity();
+    expect(sw.liveBook.dayStart).toBe(97);
+  });
+});
+
+describe('the Microstructure agent shows its live reading', () => {
+  it("each coin's order-book and trade-flow reading reaches the screen, with how fresh the book is", async () => {
+    const now = Date.UTC(2026, 11, 5, 12);
+    const ex = fakeExchange(now);
+    sw = new CryptoSwarm({ ccxt: ex.ccxt, db: memDb(), now: () => now });
+    sw.setConfig({ coins: ['BTC'], agents: { auction: false, trend: false, lab: false } });
+    await sw.start();
+    expect(sw.state().coins[0].micro.ready).toBe(false);
+    const emit = ex.subs.get('BTC/USDC:USDC');
+    emit({ kind: 'status', state: 'open' });
+    // buyers stacked in the book, and buying in the tape
+    emit({ kind: 'book', bids: [[100, 9], [99.9, 8]], asks: [[100.1, 2], [100.2, 1]] });
+    emit({ kind: 'trades', trades: [{ p: 100.1, q: 3, s: 'buy', t: now - 2000 }, { p: 100.1, q: 1, s: 'sell', t: now - 1000 }] });
+    const m = sw.state().coins[0].micro;
+    expect(m.ready).toBe(true);
+    expect(m.book).toBeGreaterThan(0.5);
+    expect(m.flow).toBeCloseTo(0.5, 5);
+    expect(m.bookAgeS).toBe(0);
   });
 });

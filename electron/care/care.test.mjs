@@ -6,7 +6,7 @@ import { drawdownR, healthOf, strategyHealth, worsened } from './health.mjs';
 import { rateOn, ratesFromChart, taxCsv, taxYearOf, taxYearRange } from './tax.mjs';
 import { backText, clearedText, dailyText, problemsOf, weeklyText } from './reports.mjs';
 import { Care, localDay } from './care.mjs';
-import { Approvals } from './approve.mjs';
+import { Approvals, starText, teamText } from './approve.mjs';
 import { Probation } from './probation.mjs';
 import { Retuner } from './retune.mjs';
 import { Remote } from './remote.mjs';
@@ -616,5 +616,20 @@ describe('the monthly re-tuner', () => {
     expect(await r.tap(m.keyboard[0][0].callback_data)).toMatch(/New settings applied[\s\S]*probation/);
     expect(lab.deployedList[0]).toMatchObject({ scale: 0.25, spec: { name: 'Ride the trend', signal: { p: { lookback: 72 } } } });
     expect(await r.tap(m.keyboard[1][0].callback_data)).toMatch(/Already answered/);
+  });
+});
+
+describe('win rates on the phone', () => {
+  it('a star shows its win rate on unseen data and on fresh data; a team shows each member’s', () => {
+    const star = { id: 's', name: 'Order block retest · s', style: 'intraday', coins: ['BTC'], flow: {}, tfH: 1, stage: 'proven', sig: true, dsr: 0.9, oos: { cagr: 2.4, sharpe: 2.4, maxDD: 0.1, trades: 80, t: 3, winRate: 0.4375 }, forward: { ret: 0.09, trades: 31, sharpe: 1.8, maxDD: 0.04, bars: 900, days: 60, winRate: 0.516 } };
+    const html = starText(star);
+    expect(html).toMatch(/Win rate[^\n]*44% of 80/);
+    expect(html).toMatch(/Proven on fresh data<\/b> — 31 trades, \+9\.0%, 52% won/);
+    const team = { key: 't', days: 120, ret: 0.8, sharpe: 2, maxDD: 0.08, members: ['scalp', 'intraday', 'swing'].map((pace, i) => ({ id: `m${i}`, name: `${pace} m`, pace, fresh: { trades: 30, ret: 0.04, maxDD: 0.02 }, weight: 1 / 3, sharpe: 1.2, flow: {}, tfH: 1, coins: ['BTC'], stage: 'proven', sig: true, oos: { sharpe: 2, t: 3, trades: 40 + i, winRate: 0.5 + i / 10 }, dsr: 0.9 })) };
+    const th = teamText(team);
+    expect(th).toMatch(/Win rate[^\n]*50% of 40/);
+    expect(th).toMatch(/Win rate[^\n]*70% of 42/);
+    // a strategy without a win rate on record (saved by an older version) is shown without the row, never as 0 %
+    expect(starText({ ...star, oos: { ...star.oos, winRate: undefined } })).not.toMatch(/Win rate/);
   });
 });

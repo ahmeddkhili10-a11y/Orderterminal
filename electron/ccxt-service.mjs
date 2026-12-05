@@ -6,6 +6,8 @@ import { clockSafe } from './clock.mjs';
 import { isKeyRejection, keyChecklist, publicIp } from './keyErrors.mjs';
 import { buildOrder, closeOrderFor, exchangeQuirks, RateGate, sanitizeLimits, USD_QUOTES } from './trading.mjs';
 import { assertAgentKey, capLeverage, HL, hyperliquidKeyChecks } from './hyperliquid.mjs';
+import { guardHyperliquid, hlGate, statsFromSnapshot } from './hlGate.mjs';
+import { perpFlows } from './cswarm/flows.mjs';
 
 /** exchanges whose candles need an API key */
 const AUTH_CANDLES = new Set(['luno']);
@@ -100,6 +102,8 @@ export class CcxtService {
     this.privateCache = new Map();
     this.streams = new Map();
     this.gate = new RateGate();
+    /** every Hyperliquid request this app makes shares one budget (hlGate.mjs) */
+    this.hl = opts.hlGate ?? hlGate;
   }
 
   /**
@@ -146,7 +150,7 @@ export class CcxtService {
     if (!ex) {
       const Cls = pro ? this.lib.pro[id] : this.lib[id];
       if (!Cls) throw new Error(`unknown exchange ${id}`);
-      ex = new Cls({ enableRateLimit: true });
+      ex = guardHyperliquid(new Cls({ enableRateLimit: true }), this.hl);
       this.publicCache.set(key, ex);
     }
     return ex;
@@ -187,7 +191,7 @@ export class CcxtService {
     if (s.kind !== 'exchange' || !s.exchange) throw new Error('this key is not an exchange key');
     const Cls = this.lib[s.exchange];
     if (!Cls) throw new Error(`unknown exchange ${s.exchange}`);
-    const ex = clockSafe(new Cls({ enableRateLimit: true, ...credentialsFrom(s.fields) }), (diff) => this.onClock?.(ex.name ?? s.exchange, diff));
+    const ex = guardHyperliquid(clockSafe(new Cls({ enableRateLimit: true, ...credentialsFrom(s.fields) }), (diff) => this.onClock?.(ex.name ?? s.exchange, diff)), this.hl, { privateConn: true });
     // Hyperliquid: an API wallet's key only — never the main wallet's, which can withdraw
     if (s.exchange === HL) assertAgentKey(s.fields.walletAddress, this.agentAddress(ex, s.fields.privateKey));
     if (sandbox) {
@@ -324,7 +328,7 @@ export class CcxtService {
           const pro = Boolean(this.lib.pro[exchangeId]);
           const Cls = pro ? this.lib.pro[exchangeId] : this.lib[exchangeId];
           if (!Cls) throw Object.assign(new Error(`unknown exchange ${exchangeId}`), { final: true });
-          ex = new Cls({ enableRateLimit: true, newUpdates: true });
+          ex = guardHyperliquid(new Cls({ enableRateLimit: true, newUpdates: true }), this.hl);
           // testnet bots must read testnet prices, not the live market
           if (opts.sandbox) ex.setSandboxMode(true);
           state.ex = ex;
@@ -429,6 +433,18 @@ export class CcxtService {
     let n = 0;
     while (!state.stop) {
       const stats = {};
+      // Hyperliquid: every number from its market snapshot, one request shared by every feed (hlGate.mjs)
+      if (ex.id === 'hyperliquid' && typeof ex.publicPostInfo === 'function') {
+        try {
+          Object.assign(stats, statsFromSnapshot(await ex.publicPostInfo({ type: 'metaAndAssetCtxs' }), market?.info?.name ?? market?.base) ?? {});
+        } catch {
+          /* optional */
+        }
+        for (const k of Object.keys(stats)) if (stats[k] === undefined || stats[k] === null) delete stats[k];
+        emit({ kind: 'stats', stats });
+        for (let i = 0; i < 10 && !state.stop; i++) await sleep(500);
+        continue;
+      }
       try {
         const t = await ex.fetchTicker(symbol);
         Object.assign(stats, { last: t.last, change24hPct: t.percentage, high24h: t.high, low24h: t.low, volume24hUsd: t.quoteVolume, markPrice: t.markPrice, indexPrice: t.indexPrice });
@@ -716,6 +732,19 @@ export class CcxtService {
     if (m.contract) return Number(bal.total?.[m.settle ?? m.quote] ?? 0);
     const { price } = await this.refPrice(ex, symbol);
     return Number(bal.total?.[m.quote] ?? 0) + Number(bal.total?.[m.base] ?? 0) * price;
+  }
+
+  /**
+   * Money moved in or out of the account since `since` (deposits, withdrawals, transfers), from
+   * the exchange's own record: [{ id, t, usd (+ in, − out), kind }]. Read-only. null where the
+   * exchange has no such record here (the swarm then judges from the balance alone).
+   */
+  async transfers(secretId, since) {
+    const ex = this.privateExchange(secretId);
+    if (ex.id !== 'hyperliquid' || typeof ex.publicPostInfo !== 'function' || !ex.walletAddress) return null;
+    await this.ready(ex);
+    const rows = await this.read(ex, () => ex.publicPostInfo({ type: 'userNonFundingLedgerUpdates', user: ex.walletAddress, startTime: Math.max(0, Math.floor(since)) }), 'deposits and withdrawals');
+    return perpFlows(rows, ex.walletAddress);
   }
 
   /**

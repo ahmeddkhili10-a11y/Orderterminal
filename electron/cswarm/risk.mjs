@@ -47,7 +47,7 @@ const localDay = (t) => {
 };
 
 export function newBook(start, now = Date.now()) {
-  return { start, peak: start, floor: 0, dayKey: localDay(now), dayStart: start, streak: 0, pausedUntil: 0, closedR: [] };
+  return { start, peak: start, floor: 0, dayKey: localDay(now), dayStart: start, streak: 0, pausedUntil: 0, closedR: [], createdAt: now, dayAt: now, peakAt: now };
 }
 
 /** Follow the account: its high, the day, the floor. */
@@ -55,11 +55,13 @@ export function updateBook(book, equity, cfg = RISK_DEFAULTS, now = Date.now()) 
   const b = { ...book };
   if (!(equity > 0)) return b;
   if (!(b.start > 0)) b.start = equity;
+  if (!(b.peak >= equity)) b.peakAt = now;
   b.peak = Math.max(b.peak || equity, equity);
   const day = localDay(now);
   if (b.dayKey !== day) {
     b.dayKey = day;
     b.dayStart = equity;
+    b.dayAt = now;
   }
   const base = b.start * cfg.floorShare;
   const lock = b.peak >= b.start * cfg.lockAt ? Math.max(b.start, b.peak * cfg.lockShare) : 0;
@@ -67,9 +69,22 @@ export function updateBook(book, equity, cfg = RISK_DEFAULTS, now = Date.now()) 
   return b;
 }
 
-/** Money moved in or out (not a gain or a loss): the record moves with it. */
-export function shiftBook(book, moved) {
-  return { ...book, start: book.start + moved, peak: book.peak + moved, dayStart: book.dayStart + moved, floor: Math.max(0, (book.floor || 0) + moved) };
+/**
+ * Money moved in or out (a deposit, a withdrawal, a transfer — not a gain or a loss): the record
+ * moves with it. With `at` (when the money moved), only what was set before then moves: today's
+ * starting value already includes a withdrawal made before the day began, the high one made
+ * before the high was reached — moving those as well would count it twice.
+ */
+export function shiftBook(book, moved, at = Infinity) {
+  const after = (t) => !(t > 0) || at >= t;
+  const b = { ...book };
+  if (after(book.createdAt)) {
+    b.start = book.start + moved;
+    b.floor = Math.max(0, (book.floor || 0) + moved);
+  }
+  if (after(book.peakAt)) b.peak = book.peak + moved;
+  if (after(book.dayAt)) b.dayStart = book.dayStart + moved;
+  return b;
 }
 
 /** After a trade closes. */

@@ -40,6 +40,20 @@ export const FARM_YEARS = { '4h': 5, '1d': 6 };
 export const FARM_MAX_COINS = 8;
 /** liquid coins kept apart to confirm what the edge finder finds: the first three not among the coins it breeds on */
 export const CONFIRM_POOL = ['LINK', 'LTC', 'ADA', 'AVAX', 'DOT', 'BCH', 'TRX', 'NEAR', 'ATOM', 'UNI'];
+/** run `fn` over `items`, at most `n` at a time; the answers in the items' order */
+export async function inPool(items, n, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const lane = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i], i);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, lane));
+  return out;
+}
+
 export const confirmCoins = (coins) => CONFIRM_POOL.filter((c) => !coins.includes(c)).slice(0, 3);
 const SOURCES = ['binance', 'okx', 'bybit', 'hyperliquid'];
 const HOUR = 3_600_000;
@@ -290,10 +304,10 @@ export class LabService {
     const behind = (tf, bars) => this.now() - (bars[bars.length - 1].time + TF_H[tf] * HOUR);
     const isLate = (tf, bars) => behind(tf, bars) < Math.max(2 * TF_H[tf], 2) * HOUR;
     for (const [tf, yrs] of Object.entries(years)) {
-      const ms = [];
-      for (const coin of cfg.coins) {
-        this.farmNote = `Loading ${coin} ${tf} history…`;
-        this.farmPush();
+      // several coins at once (four at a time): one after another, every slow answer held up all
+      // the rest. Hyperliquid's requests still share the app's one budget (hlGate.mjs).
+      let done = 0;
+      const one = async (coin) => {
         const last = this.farmLast?.[tf]?.find((m) => m.coin === coin);
         try {
           const got = useHl ? await this.hlCandles(coin, tf, yrs) : await this.candles(coin, tf, yrs, this.cfg.source, { any: true });
@@ -309,17 +323,11 @@ export class LabService {
             error ||= got.error;
           }
           // candles already in the farm that are fresher than what could be had now are kept
-          if (last && last.bars[last.bars.length - 1].time >= got.bars[got.bars.length - 1].time) {
-            ms.push(last);
-            continue;
-          }
+          if (last && last.bars[last.bars.length - 1].time >= got.bars[got.bars.length - 1].time) return last;
           // Hyperliquid did not answer this time: the candles with its prices are kept for up to a day
           // (switching the recent stretch to another exchange's prices would move every fresh-data record,
           // and a strategy could lose its proven badge for no reason of its own)
-          if (useHl && last?.hl && !got.hl && got.bars[got.bars.length - 1].time - last.bars[last.bars.length - 1].time < 24 * HOUR) {
-            ms.push(last);
-            continue;
-          }
+          if (useHl && last?.hl && !got.hl && got.bars[got.bars.length - 1].time - last.bars[last.bars.length - 1].time < 24 * HOUR) return last;
           let funding = null;
           if (this.cfg.funding && tf !== '1d') {
             try {
@@ -330,30 +338,40 @@ export class LabService {
               /* the funding rules sit this one out */
             }
           }
-          ms.push({ coin, tfH: TF_H[tf], bars: got.bars, funding, hl: useHl && !!got.hl });
+          return { coin, tfH: TF_H[tf], bars: got.bars, funding, hl: useHl && !!got.hl };
         } catch (err) {
           error ||= String(err?.message ?? err);
           if (last) {
-            ms.push(last);
             (isLate(tf, last.bars) ? late : stale).push(`${coin} ${tf}`);
-          } else missing.push(`${coin} ${tf}`);
+            return last;
+          }
+          missing.push(`${coin} ${tf}`);
+          return null;
+        } finally {
+          done++;
+          this.farmNote = `Loading ${tf} history… ${done}/${cfg.coins.length} coins`;
+          this.farmPush();
         }
-      }
+      };
+      this.farmNote = `Loading ${tf} history… 0/${cfg.coins.length} coins`;
+      this.farmPush();
+      const ms = (await inPool(cfg.coins, 4, one)).filter(Boolean);
       if (ms.length) out[tf] = ms;
     }
     // the confirmation coins: the long history alone (no Hyperliquid join, no funding); a coin that cannot be had is left out
     const confirm = {};
     for (const [tf, yrs] of Object.entries(years)) {
-      const ms = [];
-      for (const coin of confirmCoins(cfg.coins)) {
-        const last = this.farmConfirm?.[tf]?.find((m) => m.coin === coin);
-        try {
-          const got = await this.candles(coin, tf, yrs, 'binance', { any: true, skip: 'hyperliquid' });
-          ms.push(last && last.bars[last.bars.length - 1].time >= got.bars[got.bars.length - 1].time ? last : { coin, tfH: TF_H[tf], bars: got.bars, funding: null });
-        } catch {
-          if (last) ms.push(last);
-        }
-      }
+      const ms = (
+        await inPool(confirmCoins(cfg.coins), 3, async (coin) => {
+          const last = this.farmConfirm?.[tf]?.find((m) => m.coin === coin);
+          try {
+            const got = await this.candles(coin, tf, yrs, 'binance', { any: true, skip: 'hyperliquid' });
+            return last && last.bars[last.bars.length - 1].time >= got.bars[got.bars.length - 1].time ? last : { coin, tfH: TF_H[tf], bars: got.bars, funding: null };
+          } catch {
+            return last ?? null;
+          }
+        })
+      ).filter(Boolean);
       if (ms.length) confirm[tf] = ms;
     }
     this.farmConfirm = confirm;
@@ -868,14 +886,15 @@ export class LabService {
    * spliceCandles). If Hyperliquid cannot be reached, the long history alone, said so.
    */
   async hlCandles(coin, tf, years) {
-    const long = await this.candles(coin, tf, years, 'binance', { any: true, skip: 'hyperliquid' }).catch(() => null);
-    let hl = null;
+    // the long history (Binance) and Hyperliquid's own recent candles, asked for together
     let hlError = '';
-    try {
-      hl = await this.candles(coin, tf, years, 'hyperliquid', { min: 100 });
-    } catch (err) {
-      hlError = String(err?.message ?? err).slice(0, 200);
-    }
+    const [long, hl] = await Promise.all([
+      this.candles(coin, tf, years, 'binance', { any: true, skip: 'hyperliquid' }).catch(() => null),
+      this.candles(coin, tf, years, 'hyperliquid', { min: 100 }).catch((err) => {
+        hlError = String(err?.message ?? err).slice(0, 200);
+        return null;
+      }),
+    ]);
     if (!long && !hl) throw new Error(`no history for ${coin} — ${hlError}`);
     if (!hl) return { ...long, hl: null, hlError };
     if (!long) return { ...hl, hl: hl.bars[0].time, source: 'hyperliquid' };

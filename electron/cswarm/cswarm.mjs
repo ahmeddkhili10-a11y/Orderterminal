@@ -369,7 +369,10 @@ export class CryptoSwarm {
       return;
     }
     // the Microstructure agent's own view of the last seconds
-    if (m.kind === 'book') cs.micro.onBook(m.bids, m.asks, cs.micro.lastT || this.now());
+    if (m.kind === 'book') {
+      cs.micro.onBook(m.bids, m.asks, cs.micro.lastT || this.now());
+      cs.bookAt = this.now();
+    }
     else if (m.kind === 'liquidations') cs.micro.onLiquidations(m.items);
     else if (m.kind === 'trades') for (const t of m.trades) cs.micro.onTrade(t);
     for (const [agent, e] of Object.entries(cs.engines)) {
@@ -623,18 +626,55 @@ export class CryptoSwarm {
       const v = await this.ccxt.accountBalance(this.secretId, symbolFor(this.cfg.coins[0], this.cfg.exchangeId));
       if (!(v >= 0)) return;
       this.liveEquity = v;
-      // a change no trade explains is a deposit or a withdrawal: the record moves with it
-      if (prev > 0 && this.liveBook && !this.open('live').length && !this.inFlight) {
+      // deposits and withdrawals, from the exchange's own record: money moved, never a gain or a loss
+      const read = await this.syncTransfers();
+      // no such record on this exchange: a change no trade explains (with nothing open) is taken for one
+      if (read === null && prev > 0 && this.liveBook && !this.open('live').length && !this.inFlight) {
         const moved = v - prev - (this.liveFlow ?? 0);
-        if (Math.abs(moved) >= Math.max(1, prev * 0.05)) {
+        if (Math.abs(moved) >= Math.max(1, prev * 0.02)) {
           this.liveBook = shiftBook(this.liveBook, moved);
           this.say('risk', `${moved > 0 ? 'deposit' : 'withdrawal'} of ${usd(Math.abs(moved))} noticed — counted as money moved, not as a ${moved > 0 ? 'gain' : 'loss'}`);
         }
       }
       this.liveFlow = 0;
+      this.pushState();
     } catch (err) {
       this.sayOnce('equity', 'risk', `account value unavailable: ${err?.message ?? err}`, 'warn', 10 * MIN);
     }
+  }
+
+  /**
+   * Money moved in or out since the last look (the exchange's own record, flows.mjs): the risk
+   * record moves with each one, once — the daily loss limit, the high and the floor follow the
+   * money you have, not the money you took out. The first look after this version starts at the
+   * record's creation (or today's start), so a withdrawal already taken for a loss is put right.
+   * Returns how many were applied, or null when the exchange keeps no such record here.
+   */
+  async syncTransfers() {
+    if (typeof this.ccxt.transfers !== 'function' || !this.liveBook) return null;
+    const st = this.db.get('cswarm:flows') ?? null;
+    const midnight = new Date(this.now()).setHours(0, 0, 0, 0);
+    const since = st?.from ? st.from - 10 * MIN : Math.max(this.liveBook.createdAt ?? 0, midnight);
+    let list;
+    try {
+      list = await this.ccxt.transfers(this.secretId, since);
+    } catch (err) {
+      this.sayOnce('flows', 'risk', `deposits and withdrawals could not be read (${err?.message ?? err}) — trying again`, 'warn', 30 * MIN);
+      return 0;
+    }
+    if (!list) return null;
+    const seen = new Set(st?.seen ?? []);
+    let n = 0;
+    for (const f of list) {
+      if (seen.has(f.id)) continue;
+      seen.add(f.id);
+      this.liveBook = shiftBook(this.liveBook, f.usd, f.t);
+      n++;
+      this.say('risk', `${f.kind} of ${usd(Math.abs(f.usd))} on the exchange (${new Date(f.t).toLocaleString()}) — money moved, not a ${f.usd > 0 ? 'gain' : 'loss'}: today's loss limit, the high and the floor moved with it`);
+    }
+    this.db.set('cswarm:flows', { from: this.now(), seen: [...seen].slice(-300) });
+    if (n) this.persist();
+    return n;
   }
 
   // ---------- decisions ----------
@@ -1196,6 +1236,11 @@ export class CryptoSwarm {
       feed: cs.feed,
       feedError: cs.feedError,
       funding: cs.funding,
+      // the Microstructure agent's live reading of this coin's order book and trades (micro.mjs)
+      micro: (() => {
+        const r = cs.micro?.read(Math.max(cs.micro.lastT, this.now()));
+        return r ? { ready: r.ready, book: r.book, flow: r.flow, spreadBps: r.spreadBps, burst: r.burst, bookAgeS: cs.bookAt ? Math.max(0, Math.round((this.now() - cs.bookAt) / 1000)) : null, tradeAgeS: cs.micro.lastT ? Math.max(0, Math.round((this.now() - cs.micro.lastT) / 1000)) : null } : null;
+      })(),
       daily: cs.daily ? { dir: cs.daily.dir, up: cs.daily.up } : null,
       engines: Object.fromEntries(Object.entries(cs.engines).map(([a, e]) => [a, { state: e.state, warm: e.state !== 'warmup', lastSkip: e.lastSkip, lastSignal: e.lastSignal ? { setup: e.lastSignal.setup, side: e.lastSignal.side, t: e.lastSignal.t } : null }])),
     }));

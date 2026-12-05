@@ -252,6 +252,8 @@ export interface Forward {
   ret: number;
   sharpe: number;
   maxDD: number;
+  /** share of its fresh-data trades that made money, after costs */
+  winRate?: number;
   /** months (or weeks) of fresh data */
   days: number;
   /** its return each day of the fresh data (teams are read from these and the unseen stretch together) */
@@ -1746,6 +1748,7 @@ export class Farm {
       ret: p.totalReturn,
       sharpe: p.sharpe,
       maxDD: p.maxDD,
+      winRate: trades.length ? p.winRate : undefined,
       days: times.length
         ? (times[times.length - 1] - times[0]) / 86_400_000
         : 0,

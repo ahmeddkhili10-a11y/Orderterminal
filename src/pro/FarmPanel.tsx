@@ -504,6 +504,7 @@ function TableView({
             <th title="A year’s return on the unseen 30 %, trading one times the account (no leverage)">A YEAR · 1×</th>
             <th title="The same edge sized up until its worst drop on the unseen 30 % would have been 15 %, at most 5× — every loss grows by the same multiple. Simple scaling: compounding and the swarm’s risk rules left out.">SIZED UP</th>
             <th title="Return for the risk on the unseen 30 %">SHARPE</th>
+            <th title="Share of its trades on the unseen 30 % that made money, after costs — and how many trades that is. A low win rate can still be a strong edge when the wins are much bigger than the losses (look at the return and the Sharpe with it).">WIN RATE</th>
             <th title="The biggest fall from a high on the unseen 30 %">
               WORST DROP
             </th>
@@ -547,6 +548,9 @@ function TableView({
                   })()}
                 </td>
                 <td className="mono">{num(s.oos.sharpe)}</td>
+                <td className="mono" data-winrate>
+                  {Number.isFinite(s.oos.winRate) ? `${pct(s.oos.winRate, 0)} · ${s.oos.trades} tr` : "—"}
+                </td>
                 <td className="mono down">{pct(-s.oos.maxDD)}</td>
                 <td className="mono">{pct(s.periods.up, 0)}</td>
                 <td
@@ -1166,6 +1170,7 @@ function TeamCard({
               SHARE OF RISK
             </th>
             <th title="Its Sharpe ratio alone, on the team’s days">ALONE</th>
+            <th title="Share of its trades on the unseen data that made money, after costs">WIN RATE</th>
             <th title="Its record on fresh data: the vault and the candles since it was found">FRESH DATA</th>
             <th className="l">STAGE</th>
             <th className="l" />
@@ -1185,6 +1190,7 @@ function TeamCard({
                 {pct(m.weight, 0)}
               </td>
               <td className="mono">{num(m.sharpe)}</td>
+              <td className="mono">{Number.isFinite(m.oos?.winRate) ? `${pct(m.oos.winRate!, 0)} · ${m.oos.trades} tr` : "—"}</td>
               <td className="mono">{m.fresh ? `${pct(m.fresh.ret)} · ${m.fresh.trades} trades` : "—"}</td>
               <td className={`l ${STAGE_TONE[m.stage] ?? ""}`}>
                 {LADDER.find((l) => l.id === m.stage)?.name ?? m.stage}

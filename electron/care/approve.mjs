@@ -63,6 +63,9 @@ const swarmLine = (swarm) => (swarm ? (swarm.running ? `🟢 Crypto swarm runnin
 
 const AUTHORITY_FINE = '<b>Bad run:</b> the worst drop in 95 of 100 shuffled orders of its trades, at 1 % risk a trade. <b>Longest dip:</b> the longest it spent below its previous best on data it never saw. <b>Council decides:</b> the swarm’s council can block a signal it disagrees with. <b>Trade as tested:</b> only Guardian and Risk can stop a trade. Every deployment starts on probation at ¼ size and moves to full size once 12 live trades are on track. <b>Fits your account:</b> the share of its tested trades Hyperliquid would take on your account — it takes no order under $10, so a small trade is rounded up to $10 while its loss at the stop stays within 2 % of the account, and skipped otherwise; a strategy is offered only when nine in ten of its trades fit. Sized up is the same edge scaled until its worst drop would be 15 % (at most 5×) — the swarm sizes each trade by its own risk rules, not at that multiple. Past results do not promise future ones.';
 
+/** a win rate in words: the share of trades that made money, and of how many */
+export const winWords = (w, n) => `${Math.round(w * 100)}%${Number.isFinite(n) && n > 0 ? ` of ${n}` : ''}`;
+
 /** a team, for the phone */
 export function teamText(t, { title, swarm } = {}) {
   const lev = Math.max(0, Math.min(5, 0.15 / Math.max(t.maxDD, 0.005)));
@@ -76,6 +79,7 @@ export function teamText(t, { title, swarm } = {}) {
       table([
         ['Fresh data', f ? pct(f.ret) : 'none yet'],
         ...(f ? [['Fresh trades', String(f.trades)]] : []),
+        ...(Number.isFinite(m.oos?.winRate) ? [['Win rate', winWords(m.oos.winRate, m.oos.trades)]] : []),
         ['Sharpe alone', num(m.sharpe)],
         ['Share of risk', `${Math.round(m.weight * 100)}%`],
         ...(c && Number.isFinite(c.perWeek) ? [['Trades a week', `≈ ${c.perWeek.toFixed(1)}`]] : []),
@@ -109,7 +113,7 @@ export function starText(s, { title, swarm } = {}) {
   const w = flowWords(s.flow);
   const c = s.confirm;
   const proof = [
-    f ? `✅ <b>Proven on fresh data</b> — ${f.trades} trades, ${pct(f.ret)}, Sharpe ${num(f.sharpe)}${s.provenAt ? ` <i>(since ${date(s.provenAt)})</i>` : ''}` : null,
+    f ? `✅ <b>Proven on fresh data</b> — ${f.trades} trades, ${pct(f.ret)}${Number.isFinite(f.winRate) ? `, ${Math.round(f.winRate * 100)}% won` : ''}, Sharpe ${num(f.sharpe)}${s.provenAt ? ` <i>(since ${date(s.provenAt)})</i>` : ''}` : null,
     s.sig ? '✅ <b>Significant</b> on the unseen data, allowing for every bot tried' : null,
     s.confirmed && c ? `✅ <b>Confirmed on new coins</b> — in profit on ${c.up} of ${c.coins.length} (${e(c.coins.join(', '))}), ${c.trades} trades` : null,
     !s.sig && !s.confirmed ? `⚠️ <b>Not yet significant</b>, nor confirmed on new coins${c ? ` (in profit on ${c.up} of ${c.coins.length})` : ''} — weigh that before deploying` : null,
@@ -121,6 +125,7 @@ export function starText(s, { title, swarm } = {}) {
       table([
         ['A year (1×)', pct(o.cagr, 0)],
         [`Sized up ${z.lev.toFixed(1)}×`, pct(z.ret, 0)],
+        ...(Number.isFinite(o.winRate) ? [['Win rate', winWords(o.winRate, o.trades)]] : []),
         ['Sharpe', num(o.sharpe)],
         ['Worst drop', drop(o.maxDD)],
         ['Trades', String(o.trades ?? 0)],

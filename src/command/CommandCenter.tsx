@@ -640,6 +640,14 @@ export function CommandCenter() {
   const makerFills = lastEntries.filter((p) => /maker/.test(p.entryHow ?? '')).length;
   const timed = lastEntries.filter((p) => !!p.heldHow).length;
   const improved = lastEntries.filter((p) => /maker/.test(p.entryHow ?? '') || /bps better/.test(p.heldHow ?? '')).length;
+  // the Microstructure agent's live reading of the coin in focus: book and trade-flow pressure, −1 (sellers) … +1 (buyers)
+  const mc = focus ?? coins[0] ?? null;
+  const mr = mc?.micro ?? null;
+  const mLive = !!mr?.ready && (mr.bookAgeS === null || mr.bookAgeS < 60);
+  const pressure = mLive ? ((mr!.book ?? mr!.flow ?? 0) + (mr!.flow ?? mr!.book ?? 0)) / 2 : null;
+  const pct = (x: number | null) => (x === null ? '—' : `${x >= 0 ? '+' : '−'}${Math.round(Math.abs(x) * 100)}%`);
+  const pressureText = pressure === null ? '—' : `${pressure >= 0 ? 'BUY' : 'SELL'} ${Math.round(Math.abs(pressure) * 100)}`;
+  const microWhy = !mc ? 'no coin yet' : mc.feed !== 'open' ? `waiting for ${mc.coin}'s feed (${mc.feed}${mc.feedError ? `: ${mc.feedError.slice(0, 60)}` : ''})` : `waiting for ${mc.coin}'s order book`;
   const agentGauge = (id: 'auction' | 'trend', i: number) => {
     const b = by[id];
     const on = st.cfg.agents[id];
@@ -843,13 +851,19 @@ export function CommandCenter() {
             {councilDecides && <Gauge value={councilRate} text={councilRate === null ? '—' : `${Math.round(councilRate * 100)}%`} label="Council" sub={`${trades} traded · ${passes} passed (1 h)`} color={GC[4]} dim={councilRate === null} />}
             {microOn && (
               <Gauge
-                value={lastEntries.length ? improved / lastEntries.length : null}
-                text={lastEntries.length ? `${improved}/${lastEntries.length}` : '—'}
-                label="Micro · entries"
-                sub={lastEntries.length ? `${makerFills} maker fills · ${timed} timed` : 'times every entry · none yet'}
+                value={lastEntries.length ? improved / lastEntries.length : pressure === null ? null : (pressure + 1) / 2}
+                text={lastEntries.length ? `${improved}/${lastEntries.length}` : pressureText}
+                label={lastEntries.length ? 'Micro · entries' : `Micro · ${mc?.coin ?? '—'}`}
+                sub={
+                  lastEntries.length
+                    ? `${makerFills} maker fills · ${timed} timed${pressure !== null ? ` · now ${pressureText}` : ''}`
+                    : mLive
+                      ? `book ${pct(mr!.book)} · flow ${pct(mr!.flow)} · spread ${mr!.spreadBps === null ? '—' : `${mr!.spreadBps.toFixed(1)} bp`}`
+                      : microWhy
+                }
                 color={GC[4]}
-                dim={!lastEntries.length}
-                title="The Microstructure agent at work on every entry, strategies deployed as tested included: entries filled cheaper resting in the book (maker), and entries it held for better timing that then got in at a better price, out of the last 50."
+                dim={!lastEntries.length && !mLive}
+                title={`The Microstructure agent reads every coin's order book and trades as they happen, and times every entry with it — strategies deployed as tested included. Before any entry it shows its live reading of the coin in focus: buying or selling pressure in the book (the top levels) and in the trades of the last few seconds. With entries: how many filled cheaper resting in the book (maker), or got in at a better price after it held them, out of the last 50.`}
               />
             )}
             <Gauge value={ft ? ft.accuracy : st.forest.samples ? Math.min(1, st.forest.samples / 200) : null} text={ft?.accuracy != null ? `${Math.round(ft.accuracy * 100)}%` : `${st.forest.samples}`} label="Forest" sub={ft ? `accuracy · ${ft.n} trades learned` : `${st.forest.samples} samples · learning`} color={GC[5]} dim={!ft} />
