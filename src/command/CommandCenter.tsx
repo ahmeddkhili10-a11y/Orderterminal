@@ -647,7 +647,7 @@ export function CommandCenter() {
   const pressure = mLive ? ((mr!.book ?? mr!.flow ?? 0) + (mr!.flow ?? mr!.book ?? 0)) / 2 : null;
   const pct = (x: number | null) => (x === null ? '—' : `${x >= 0 ? '+' : '−'}${Math.round(Math.abs(x) * 100)}%`);
   const pressureText = pressure === null ? '—' : `${pressure >= 0 ? 'BUY' : 'SELL'} ${Math.round(Math.abs(pressure) * 100)}`;
-  const microWhy = !mc ? 'no coin yet' : mc.feed !== 'open' ? `waiting for ${mc.coin}'s feed (${mc.feed}${mc.feedError ? `: ${mc.feedError.slice(0, 60)}` : ''})` : `waiting for ${mc.coin}'s order book`;
+  const microWhy = !mc ? (st.running ? 'starting its coins…' : 'reads the order book when the swarm runs') : mc.feed !== 'open' ? `waiting for ${mc.coin}'s feed (${mc.feed}${mc.feedError ? `: ${mc.feedError.slice(0, 60)}` : ''})` : `waiting for ${mc.coin}'s order book`;
   const agentGauge = (id: 'auction' | 'trend', i: number) => {
     const b = by[id];
     const on = st.cfg.agents[id];
@@ -853,7 +853,7 @@ export function CommandCenter() {
               <Gauge
                 value={lastEntries.length ? improved / lastEntries.length : pressure === null ? null : (pressure + 1) / 2}
                 text={lastEntries.length ? `${improved}/${lastEntries.length}` : pressureText}
-                label={lastEntries.length ? 'Micro · entries' : `Micro · ${mc?.coin ?? '—'}`}
+                label={lastEntries.length ? 'Micro · entries' : mc ? `Micro · ${mc.coin}` : 'Micro'}
                 sub={
                   lastEntries.length
                     ? `${makerFills} maker fills · ${timed} timed${pressure !== null ? ` · now ${pressureText}` : ''}`
