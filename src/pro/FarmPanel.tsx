@@ -24,6 +24,7 @@ import {
 import { buildSpec, STYLE_MAP, STYLES, type StyleId } from "../lab/flow";
 import { startLabLink, useLab, type Authority } from "../lab/store";
 import { testedStats } from "../lab/live";
+import { regimeList, withRegimes } from "../lab/regime";
 import { Popover, type PanelProps } from "../ui/controls";
 import { useZarRate } from "../ui/zarRate";
 import { accountWords, DEFAULT_ACCOUNT_USD, needWords, MIN_ORDER_USD } from "../lab/accountFit";
@@ -692,7 +693,7 @@ function DetailView({
     void desktop.lab
       .deploy(
         {
-          spec: { ...built.spec, name: s.name },
+          spec: withRegimes({ ...built.spec, name: s.name }, s.regimes),
           tfH: s.tfH,
           stats: {
             sharpe: s.oos.sharpe,
@@ -1102,7 +1103,7 @@ function ArmyBox({ farm, explain, busy, onSel, onMsg, onFocus }: { farm: FarmVie
       </div>
       {explain && (
         <div className="lab-line muted">
-          The edge finder picks scalping strategies one by one, best first — the steadiest on data they never saw, a high win rate counting in — and lets each next one in only if it does not move with any member already in and the army is at least as strong with it. Each member keeps its own coins, so they trade different markets at the same time; each carries the same share of the risk. Only proven edges join: significant on the unseen data (or confirmed on new coins) and proven on fresh data. Every entry is timed by the Microstructure agent.
+          The edge finder picks scalping strategies one by one, best first — the steadiest on data they never saw, a high win rate counting in — and lets each next one in only if it does not move with any member already in and the army is at least as strong with it. Each member keeps its own coins (its best, shared out so no two wait on each other for a coin), so they trade different markets at the same time; each carries the same share of the risk, and each sits out the market regimes it lost in on data it never saw. Recruits are paper-traded live by the swarm on every coin it watches — 25 paper trades in profit and steady prove one faster; losing on paper fades it. A deployed member that is paused for drifting (or retired) is left out, the next proven scalper steps up, and the swap is offered on your phone. Only proven edges join: significant on the unseen data (or confirmed on new coins) and proven on fresh data. Every entry is timed by the Microstructure agent.
         </div>
       )}
       {a ? (
@@ -1139,9 +1140,10 @@ function ArmyBox({ farm, explain, busy, onSel, onMsg, onFocus }: { farm: FarmVie
               <tr>
                 <th className="l">MEMBER</th>
                 <th className="l">CANDLES</th>
-                <th className="l">COINS</th>
+                <th className="l" title="Its own coins in the army: its best on the unseen data, kept apart from the other members' so no two wait on each other for a coin">ITS COINS</th>
                 <th title="Share of its trades on the unseen data that made money, after costs">WIN RATE</th>
                 <th title="Its share of the army's risk: inverse volatility, so each member carries the same risk">SHARE OF RISK</th>
+                <th className="l" title="The market regimes it sits out live: those where it lost on data it never saw (volatility against the last 200 candles; trending or ranging by how straight the price moved)">SITS OUT</th>
                 <th title="Its record on fresh data: the vault and the candles since it was found">FRESH DATA</th>
                 <th className="l">STAGE</th>
               </tr>
@@ -1154,9 +1156,10 @@ function ArmyBox({ farm, explain, busy, onSel, onMsg, onFocus }: { farm: FarmVie
                     {deployed.some((d) => d.name === m.name) ? <span className="up"> · ✓ deployed</span> : null}
                   </td>
                   <td className="l muted">{tfOf(m.tfH)}</td>
-                  <td className="l muted">{(m.coins ?? []).join(" ")}</td>
+                  <td className="l muted" title={`tested on ${(m.coins ?? []).join(" ")}`} data-member-coins>{(m.assigned?.length ? m.assigned : m.coins ?? []).join(" ")}</td>
                   <td className="mono">{Number.isFinite(m.oos?.winRate) ? `${pct(m.oos.winRate!, 0)} · ${m.oos.trades} tr` : "—"}</td>
                   <td className="mono">{pct(m.weight, 0)}</td>
+                  <td className="l muted" data-member-sits>{regimeList(m.regimes?.blocked) || "—"}</td>
                   <td className="mono">{m.fresh ? `${pct(m.fresh.ret)} · ${m.fresh.trades} tr` : "—"}</td>
                   <td className={`l ${STAGE_TONE[m.stage] ?? ""}`}>{LADDER.find((l) => l.id === m.stage)?.name ?? m.stage}</td>
                 </tr>
@@ -1201,6 +1204,13 @@ function ArmyBox({ farm, explain, busy, onSel, onMsg, onFocus }: { farm: FarmVie
             <div key={r.id} className="lab-line" onClick={() => onSel(r.id)}>
               <b>{r.name.split(" · ")[0]}</b> <span className="muted">· {paceOf(r.style)} · {LADDER.find((l) => l.id === r.stage)?.name ?? r.stage}{Number.isFinite(r.winRate) ? ` · wins ${pct(r.winRate!, 0)}` : ""}</span>
               <div className="muted">needs: {r.missing.join("; ") || "time on fresh data"}</div>
+              {r.shadow && r.shadow.trades > 0 ? (
+                <div className="muted" data-recruit-paper>
+                  live paper: {r.shadow.trades} trade{r.shadow.trades === 1 ? "" : "s"} · <span className={r.shadow.ret >= 0 ? "up" : "down"}>{pct(r.shadow.ret, 1)}</span> · wins {pct(r.shadow.winRate, 0)}
+                </div>
+              ) : (
+                <div className="muted" data-recruit-paper>live paper: waiting for its first signal (the swarm paper-trades it while running)</div>
+              )}
             </div>
           ))}
         </div>
@@ -1267,7 +1277,7 @@ function TeamCard({
         const built = buildSpec(m.flow);
         await desktop.lab.deploy(
           {
-            spec: { ...built.spec, name: m.name },
+            spec: withRegimes({ ...built.spec, name: m.name }, m.regimes),
             tfH: m.tfH,
             stats: {
               sharpe: m.oos.sharpe,
@@ -1435,7 +1445,7 @@ function FleetView({
       .then(() =>
         desktop!.lab.deploy(
           {
-            spec: { ...built.spec, name: s.name },
+            spec: withRegimes({ ...built.spec, name: s.name }, s.regimes),
             tfH: s.tfH,
             stats: {
               sharpe: s.oos.sharpe,

@@ -443,3 +443,50 @@ describe('the Microstructure agent shows its live reading', () => {
     expect(m.bookAgeS).toBe(0);
   });
 });
+
+describe('v2.5: regimes, and the army’s recruits on paper', () => {
+  const setup = (now, deployed, recruits = []) => {
+    const ex = fakeExchange(now);
+    const bars = (base) => Array.from({ length: 400 }, (_, i) => ({ time: now - (400 - i) * HOUR, open: base + i * 0.01, high: base + i * 0.01 + 0.2, low: base + i * 0.01 - 0.2, close: base + i * 0.01, volume: 5 + (i % 7) }));
+    ex.ccxt.history = vi.fn(async (_ex, symbol) => bars(symbol.startsWith('BTC') ? 60_000 : 3000));
+    ex.ccxt.fundingHistory = vi.fn(async () => Array.from({ length: 300 }, (_, i) => ({ time: now - (300 - i) * HOUR, rate: i === 299 ? 0.001 : 0 })));
+    const shadowed = [];
+    const s = new CryptoSwarm({ ccxt: ex.ccxt, db: memDb(), now: () => now, labDeployed: () => deployed, labShadow: () => recruits, onShadow: (r) => shadowed.push(r) });
+    s.setConfig({ coins: ['ETH'], agents: { auction: false, trend: false, lab: true } });
+    return { s, ex, shadowed };
+  };
+  const exit = { stopAtr: 2, targetR: 1.5, trailAtr: 0, maxBars: 24, onFlip: false, stopVol: 0 };
+  const carry = (extra = {}) => ({ name: 'carry · x', signal: { id: 'carry', p: { lookback: 24, band: 0.1 } }, filters: [], exit, sides: 'both', ...extra });
+
+  it('a deployed strategy sits out a regime it lost in — it says so, and no trade is proposed', async () => {
+    const now = Date.UTC(2026, 10, 5, 12);
+    const { s } = setup(now, [{ id: 'c', on: true, tfH: 1, coins: ['ETH'], spec: carry({ regimeBlock: ['calm-range', 'calm-trend', 'wild-range', 'wild-trend'] }) }]);
+    sw = s;
+    await sw.start();
+    await sw.slow();
+    const said = sw.lines.map((l) => l.text).join(' | ');
+    expect(said).toMatch(/“carry” sits this one out — the market is (calm|volatile) and (ranging|trending)/);
+    expect(said).not.toMatch(/proposes a SHORT/);
+  });
+
+  it('a recruit trades on paper on the coin, from the same signal — never an order — and its record goes to the edge finder', async () => {
+    const now = Date.UTC(2026, 10, 5, 12);
+    const { s, ex, shadowed } = setup(now, [], [{ id: 'rec1', name: 'carry · x', spec: carry(), tfH: 1, blocked: [] }]);
+    sw = s;
+    sw.setMode('paper');
+    await sw.start();
+    await sw.slow();
+    expect(sw.paperArmy.open).toHaveLength(1);
+    expect(sw.paperArmy.open[0]).toMatchObject({ rid: 'rec1', coin: 'ETH', side: 'sell' });
+    expect(ex.ccxt.placeOrder).not.toHaveBeenCalled();
+    expect(sw.open()).toHaveLength(0);
+    // the price runs through its stop: closed on paper, the record reported on the next five-minute look
+    sw.coins.get('ETH').price = 1e9;
+    sw.tick();
+    expect(sw.paperArmy.open).toHaveLength(0);
+    sw.shadowAt = 0;
+    await sw.slow();
+    expect(shadowed.at(-1).rec1).toMatchObject({ trades: 1, winRate: 0 });
+    expect(shadowed.at(-1).rec1.ret).toBeLessThan(0);
+  });
+});

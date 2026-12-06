@@ -28,7 +28,7 @@ import { fromBot, fromSwarm, TradeJournal } from './care/journal.mjs';
 import { jnState, journalView } from './care/journalCard.mjs';
 import { renderCardPng } from './care/journalShot.mjs';
 import { Care } from './care/care.mjs';
-import { Approvals } from './care/approve.mjs';
+import { Approvals, ARMY_KEY } from './care/approve.mjs';
 import { Probation } from './care/probation.mjs';
 import { Retuner } from './care/retune.mjs';
 import { Remote } from './care/remote.mjs';
@@ -39,6 +39,7 @@ import { handleOf, startTopmostWatch } from './topmostWatch.mjs';
 import { extrasFailedBefore, failedBefore, lastStart, splashHtml, startStartup } from './startup.mjs';
 import { buildSpec } from '../src/lab/flow.ts';
 import { testedStats } from '../src/lab/live.ts';
+import { withRegimes } from '../src/lab/regime.ts';
 import { costsForTests, measureCosts } from './care/costs.mjs';
 import { journalCsv, ratesFromChart, taxCsv, taxYearOf, taxYearRange } from './care/tax.mjs';
 import { collectBackup, openBackup, passwordProblem, peekBackup, restoreBackup, sealBackup } from './care/backup.mjs';
@@ -1734,13 +1735,17 @@ app.whenReady().then(async () => {
     deploy: async (m, authority) => {
       await services;
       const built = buildSpec(m.flow);
-      lab.deploy({ spec: { ...built.spec, name: m.name }, tfH: m.tfH, stats: { sharpe: m.oos.sharpe, t: m.oos.t, dsr: m.dsr, trades: m.oos.trades, ...testedStats(m.oos, m.tfH), verdict: `edge finder · ${m.via === 'star' ? 'star (over 200 % a year)' : 'team'} · ${m.stage} · from your phone` }, authority }, { crypto: true, meme: false }, m.coins);
+      lab.deploy({ spec: withRegimes({ ...built.spec, name: m.name }, m.regimes), tfH: m.tfH, stats: { sharpe: m.oos.sharpe, t: m.oos.t, dsr: m.dsr, trades: m.oos.trades, ...testedStats(m.oos, m.tfH), verdict: `edge finder · ${m.via === 'star' ? 'star (over 200 % a year)' : 'team'} · ${m.stage} · from your phone` }, authority }, { crypto: true, meme: false }, m.coins);
       log('info', `deployed "${m.name}" from Telegram (${authority})`);
     },
     // the scalping army: every member at once, with the swarm's coins and a slot for each
     army: () => lab?.farmState().army ?? null,
     recruits: () => lab?.farmState().armyRecruits ?? [],
     deployArmy: (authority) => deployArmy(authority, 'phone'),
+    // rotation: a benched member (paused for drifting, or retired) is replaced by the next proven one, on your tap
+    deployments: () => (lab ? lab.deployedList : []),
+    swap: (m, authority, out) => swapArmyMember(m, authority, out),
+    bench: (names) => lab?.farmBench(names),
     swarm: () => (cswarm ? { running: cswarm.running, mode: cswarm.mode } : null),
     waiting: () => lab?.farmState().teamWait ?? [],
     // proven on fresh data and over 200 % a year: offered one by one
@@ -1938,6 +1943,9 @@ app.whenReady().then(async () => {
         ccxt: ccxtSvc,
         db,
         labDeployed: () => lab.deployed('crypto'),
+        // the scalping army's recruits, paper-traded live on every coin; their records go back to the edge finder
+        labShadow: () => lab.armyShadow(),
+        onShadow: (records) => lab.farmShadow(records),
         emit: (ch, payload) => {
           for (const w of BrowserWindow.getAllWindows()) if (!w.webContents.isDestroyed()) w.webContents.send(`cswarm:${ch}`, payload);
           // a failed exit or entry is told at once, even with the window closed
@@ -2164,28 +2172,60 @@ async function deployArmy(authority = 'tested', via = 'screen') {
   await services;
   const army = lab.farmState().army;
   if (!army?.members?.length) throw new Error('there is no scalping army yet — leave the edge finder running on the scalping paces');
-  const have = new Set(lab.deployedList.map((d) => d.spec.name));
+  const byName = new Map(lab.deployedList.map((d) => [d.spec.name, d.id]));
   let added = 0;
+  const rec = [];
   for (const m of army.members) {
-    if (have.has(m.name)) continue;
-    const built = buildSpec(m.flow);
-    lab.deploy({ spec: { ...built.spec, name: m.name }, tfH: m.tfH, stats: { sharpe: m.oos.sharpe, t: m.oos.t, dsr: m.dsr, trades: m.oos.trades, ...testedStats(m.oos, m.tfH), verdict: `edge finder · scalping army · ${m.stage}${via === 'phone' ? ' · from your phone' : ''}` }, authority: authority === 'council' ? 'council' : 'tested' }, { crypto: true, meme: false }, m.coins);
-    added++;
+    let id = byName.get(m.name);
+    if (!id) {
+      id = deployMember(m, authority, `scalping army · ${m.stage}${via === 'phone' ? ' · from your phone' : ''}`);
+      added++;
+    }
+    rec.push({ name: m.name, labId: id, coins: m.assigned ?? m.coins });
   }
+  // the deployed army, for rotation (approve.mjs): which deployment each member is
+  db.set(ARMY_KEY, { at: Date.now(), members: rec, out: [] });
+  const fit = await fitSwarmToArmy(rec);
+  log('info', `scalping army deployed (${via}, ${authority}): ${added} new of ${army.members.length} members, coins ${fit.coins.join(' ')}, up to ${fit.maxOpen} at once`);
+  return { added, members: army.members.length, ...fit };
+}
+
+/**
+ * One army member deployed: on its own coins (shared out so members do not wait on each other for
+ * a coin) and with the market regimes it sits out. Returns the deployment's id.
+ */
+function deployMember(m, authority, verdict) {
+  const built = buildSpec(m.flow);
+  return lab.deploy({ spec: withRegimes({ ...built.spec, name: m.name }, m.regimes), tfH: m.tfH, stats: { sharpe: m.oos.sharpe, t: m.oos.t, dsr: m.dsr, trades: m.oos.trades, ...testedStats(m.oos, m.tfH), verdict: `edge finder · ${verdict}` }, authority: authority === 'council' ? 'council' : 'tested' }, { crypto: true, meme: false }, m.assigned?.length ? m.assigned : m.coins);
+}
+
+/** the swarm trades every coin the army's members need (the eight most shared first) with a slot for each member */
+async function fitSwarmToArmy(members) {
   const count = new Map();
-  for (const m of army.members) for (const c of m.coins ?? []) count.set(c, (count.get(c) ?? 0) + 1);
+  for (const m of members) for (const c of m.coins ?? []) count.set(c, (count.get(c) ?? 0) + 1);
   const armyCoins = [...count.entries()].sort((a, b) => b[1] - a[1]).map(([c]) => c);
   const cur = cswarm.cfg;
   const coins = [...new Set([...armyCoins, ...cur.coins])].slice(0, 8);
-  const maxOpen = Math.max(cur.risk.maxOpen ?? 2, Math.min(8, army.members.length));
+  const maxOpen = Math.max(cur.risk.maxOpen ?? 2, Math.min(8, members.length));
   if (coins.join() !== cur.coins.join() || maxOpen !== cur.risk.maxOpen) {
     const was = cswarm.running;
     if (was) await cswarm.stop();
     cswarm.setConfig({ coins, risk: { maxOpen } });
     if (was) await cswarm.start();
   }
-  log('info', `scalping army deployed (${via}, ${authority}): ${added} new of ${army.members.length} members, coins ${coins.join(' ')}, up to ${maxOpen} at once`);
-  return { added, members: army.members.length, coins, maxOpen };
+  return { coins, maxOpen };
+}
+
+/** rotation: a proven member takes a benched one's place in the army (after your tap on the phone) */
+async function swapArmyMember(m, authority, out) {
+  await services;
+  const id = deployMember(m, authority, `scalping army · ${m.stage} · stepped in for ${String(out.name).split(' · ')[0]} · from your phone`);
+  const rec = db.get(ARMY_KEY) ?? { at: Date.now(), members: [], out: [] };
+  const members = [...rec.members.filter((x) => x.labId !== out.labId), { name: m.name, labId: id, coins: m.assigned ?? m.coins }];
+  db.set(ARMY_KEY, { ...rec, members, out: [...new Set([...(rec.out ?? []), out.name])] });
+  const fit = await fitSwarmToArmy(members);
+  log('info', `army rotation: "${m.name}" in for "${out.name}" (${out.why}, ${authority})`);
+  return fit;
 }
 
 /** start this copy again as the open one (at most once per click, so it can never loop) */

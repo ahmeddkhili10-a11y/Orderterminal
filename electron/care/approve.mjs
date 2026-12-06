@@ -16,6 +16,7 @@ import { randomBytes } from 'node:crypto';
 import { escapeHtml as e } from '../../src/shared/telegram.ts';
 import { paceIdOf, sizedUp } from '../../src/lab/farm.ts';
 import { flowWords } from '../../src/lab/flowWords.ts';
+import { regimeList } from '../../src/lab/regime.ts';
 import { bullets, card, date, drop, fine, head, note, num, pct, section, table } from '../../src/shared/tgcard.ts';
 
 const DAY = 86_400_000;
@@ -163,7 +164,8 @@ export function armyText(a, { title, swarm } = {}) {
   const members = a.members.map((m) => {
     const w = flowWords(m.flow);
     const win = Number.isFinite(m.oos?.winRate) ? ` · wins ${winWords(m.oos.winRate, m.oos.trades)}` : '';
-    return `⚡ <b>${e(w ? w.entries.join(' + ') : m.name.split(' · ')[0])}</b>\n      <i>${tfWords(m.tfH)} · ${e((m.coins ?? []).join(' '))} · ${Math.round(m.weight * 100)}% of the risk${win}</i>`;
+    const sits = regimeList(m.regimes?.blocked);
+    return `⚡ <b>${e(w ? w.entries.join(' + ') : m.name.split(' · ')[0])}</b>\n      <i>${tfWords(m.tfH)} · ${e((m.assigned ?? m.coins ?? []).join(' '))} · ${Math.round(m.weight * 100)}% of the risk${win}</i>${sits ? `\n      <i>sits out: ${e(sits)}</i>` : ''}`;
   });
   return card([
     head('⚔️', title ?? 'The scalping army is ready', `${n} proven scalping strategies on ${a.coins.length} coins, picked to fit into each other — they trade at the same time, as one unit.`),
@@ -181,15 +183,46 @@ export function armyText(a, { title, swarm } = {}) {
     section('🧭 If you deploy it', bullets([
       `The swarm trades ${e(a.coins.slice(0, 8).join(', '))}${a.coins.length > 8 ? ' (the eight with the most members)' : ''}`,
       `Up to ${slots} positions at once — each risks ${Math.round((2 / Math.max(2, slots)) * 100)}% of the usual, so the account's risk stays what it was`,
+      'Each member trades its own coins, so no two members wait on each other for a coin',
+      'Each sits out the market regimes it lost in on data it never saw',
       'Every entry timed by the Microstructure agent (maker-first, in the book)',
       'Each member starts on probation at ¼ size; full size after 12 live trades on track',
+      'A member that is paused or fades is replaced by the next proven one — you approve each swap here',
     ])),
     swarmLine(swarm),
     fine(AUTHORITY_FINE),
   ]);
 }
 
-const memberOf = (m) => ({ id: m.id, name: m.name, pace: m.pace ?? paceIdOf(m.style), flow: m.flow, tfH: m.tfH, coins: m.coins, oos: m.oos, dsr: m.dsr, stage: m.stage });
+/** why a deployed army member is benched, in words */
+const BENCH_WHY = { retired: 'was retired', paused: 'was paused — its live trades drifted from its test' };
+
+/** a benched army member and the proven one ready to take its place */
+export function swapText(out, m, { swarm } = {}) {
+  const w = flowWords(m.flow);
+  const sits = regimeList(m.regimes?.blocked);
+  return card([
+    head('🔁', 'An army member needs replacing', `<b>${e(out.name.split(' · ')[0])}</b> ${BENCH_WHY[out.why] ?? 'is off'}. The next proven scalping strategy is ready to take its place.`),
+    section('⚡ Steps in', [
+      `<b>${e(w ? w.entries.join(' + ') : m.name.split(' · ')[0])}</b>`,
+      table([
+        ['Pace', tfWords(m.tfH)],
+        ['Its coins', (m.assigned ?? m.coins ?? []).join(' ') || '—'],
+        ...(Number.isFinite(m.oos?.sharpe) ? [['Sharpe (unseen data)', num(m.oos.sharpe)]] : []),
+        ...(Number.isFinite(m.oos?.winRate) ? [['Win rate', winWords(m.oos.winRate, m.oos.trades)]] : []),
+        ...(m.fresh && Number.isFinite(m.fresh.ret) ? [['Fresh data', `${pct(m.fresh.ret, 1)} on ${m.fresh.trades} trades`]] : []),
+        ...(sits ? [['Sits out', sits]] : []),
+      ]),
+    ]),
+    section('If you swap', bullets(['It joins the army on probation at ¼ size; full size after 12 live trades on track', `${e(out.name.split(' · ')[0])} stays as it is under DEPL — resume or retire it there`, 'Nothing changes until you tap'])),
+    swarmLine(swarm),
+  ]);
+}
+
+/** the deployed army, as main.mjs records it: which deployment each member is */
+export const ARMY_KEY = 'army:deployed';
+
+const memberOf = (m) => ({ id: m.id, name: m.name, pace: m.pace ?? paceIdOf(m.style), flow: m.flow, tfH: m.tfH, coins: m.coins, assigned: m.assigned, regimes: m.regimes, fresh: m.fresh, oos: m.oos, dsr: m.dsr, stage: m.stage });
 
 export class Approvals {
   /**
@@ -213,6 +246,10 @@ export class Approvals {
     this.armyFn = o.army ?? (() => null);
     this.recruitsFn = o.recruits ?? (() => []);
     this.armyDeployFn = o.deployArmy ?? null;
+    /** rotation: every deployment ({ id, on, pausedBy, spec: { name } }), swapping one member in, telling the edge finder who is benched */
+    this.deploymentsFn = o.deployments ?? (() => []);
+    this.swapFn = o.swap ?? null;
+    this.benchFn = o.bench ?? (() => {});
     this.now = o.now ?? Date.now;
   }
 
@@ -253,7 +290,64 @@ export class Approvals {
     if (sent.key === a.key && this.now() - sent.at < 7 * DAY) return null;
     if (sent.at && this.now() - sent.at < DAY) return null;
     const deployed = new Set(this.deployedFn());
-    return a.members.some((m) => !deployed.has(m.name)) ? a : null;
+    const missing = a.members.filter((m) => !deployed.has(m.name)).length;
+    // an army already deployed: a member stepping in for a benched one is offered as a swap, not the army again
+    if (this.db.get(ARMY_KEY) && missing <= this.benched().length) return null;
+    return missing ? a : null;
+  }
+
+  /**
+   * The deployed army's members that are off: retired, or paused by the swarm's health check
+   * (a member you paused yourself is left alone — that was your decision).
+   */
+  benched() {
+    const rec = this.db.get(ARMY_KEY);
+    if (!rec?.members?.length) return [];
+    const byId = new Map((this.deploymentsFn() ?? []).map((d) => [d.id, d]));
+    const out = [];
+    for (const m of rec.members) {
+      const d = byId.get(m.labId);
+      if (!d) out.push({ name: m.name, labId: m.labId, why: 'retired' });
+      else if (!d.on && d.pausedBy && d.pausedBy !== 'you') out.push({ name: m.name, labId: m.labId, why: 'paused' });
+    }
+    return out;
+  }
+
+  /** the names the edge finder leaves out of the army: benched now, or swapped out before */
+  benchNames() {
+    const rec = this.db.get(ARMY_KEY);
+    return [...new Set([...this.benched().map((b) => b.name), ...(rec?.out ?? [])])];
+  }
+
+  /** each benched member with the proven one to take its place (each offered once a day at most) */
+  swapsDue() {
+    const a = this.armyFn();
+    if (!a?.members?.length) return [];
+    const sent = this.db.get('approve:swapSent') ?? {};
+    const deployed = new Set((this.deploymentsFn() ?? []).map((d) => d.spec?.name));
+    const benched = new Set(this.benchNames());
+    const ready = a.members.filter((m) => !deployed.has(m.name) && !benched.has(m.name));
+    const out = [];
+    for (const b of this.benched()) {
+      if (sent[b.labId] && this.now() - sent[b.labId] < DAY) continue;
+      const m = ready.shift();
+      if (!m) break;
+      out.push({ out: b, in: m });
+    }
+    return out;
+  }
+
+  /** a swap offer: its buttons */
+  makeSwap(out, m) {
+    const all = this.offers();
+    const token = randomBytes(6).toString('hex');
+    all[token] = { kind: 'swap', key: m.id, at: this.now(), out, members: [{ ...memberOf(m), via: 'army' }] };
+    this.save(all);
+    return [
+      [{ text: '🔁 Swap in · council decides', callback_data: `nd:${token}:c` }],
+      [{ text: '🔁 Swap in · trade as tested', callback_data: `nd:${token}:t` }],
+      [{ text: '✖ Not now', callback_data: `nd:${token}:x` }],
+    ];
   }
 
   /** /army: the army with its buttons — or who is in so far, and what the recruits still need */
@@ -267,7 +361,7 @@ export class Approvals {
         html: card([
           head('⚔️', 'The scalping army is forming', have.length ? `${have.length} proven scalping ${have.length === 1 ? 'strategy' : 'strategies'} so far${a && a.sharpe < 1.5 ? ` · Sharpe together ${num(a.sharpe)} (needs 1.5)` : ''}.` : 'No proven scalping strategy yet.'),
           have.length ? section('✅ In the army', have.map((m) => `⚡ ${e(m.name.split(' · ')[0])} <i>(${tfWords(m.tfH)}${Number.isFinite(m.oos?.winRate) ? ` · wins ${Math.round(m.oos.winRate * 100)}%` : ''})</i>`)) : null,
-          recruits.length ? section('⏳ On their way', recruits.slice(0, 5).map((r) => `• ${e(r.name.split(' · ')[0])}${Number.isFinite(r.winRate) ? ` <i>(wins ${Math.round(r.winRate * 100)}%)</i>` : ''}\n      <i>needs: ${e(r.missing.join('; ') || 'time on fresh data')}</i>`)) : null,
+          recruits.length ? section('⏳ On their way', recruits.slice(0, 5).map((r) => `• ${e(r.name.split(' · ')[0])}${Number.isFinite(r.winRate) ? ` <i>(wins ${Math.round(r.winRate * 100)}%)</i>` : ''}\n      <i>needs: ${e(r.missing.join('; ') || 'time on fresh data')}</i>${r.shadow?.trades ? `\n      <i>live paper: ${r.shadow.trades} trade${r.shadow.trades === 1 ? '' : 's'} · ${pct(r.shadow.ret, 1)} · wins ${Math.round(r.shadow.winRate * 100)}%</i>` : ''}`)) : null,
           section('What the army needs', bullets(['Three or more proven scalping strategies (1-, 5-, 15-minute or hourly)', 'Each significant on the unseen data (or confirmed on new coins) and proven on fresh data', 'No two moving together, and a Sharpe of 1.5+ together'])),
           note('Leave the edge finder running on the scalping paces — the army is sent here the moment it is ready.'),
         ]),
@@ -342,6 +436,18 @@ export class Approvals {
   /** the messages to send now: each ready team with its buttons, and each new star */
   check() {
     const out = [];
+    // rotation: the edge finder is told who is benched (the army is picked again without them), then each swap is offered
+    try {
+      this.benchFn(this.benchNames());
+    } catch {
+      /* told again on the next check */
+    }
+    const swapSent = this.db.get('approve:swapSent') ?? {};
+    for (const sw of this.swapsDue()) {
+      out.push({ html: swapText(sw.out, sw.in, { swarm: this.swarmFn() }), keyboard: this.makeSwap(sw.out, sw.in) });
+      swapSent[sw.out.labId] = this.now();
+    }
+    if (Object.keys(swapSent).length) this.db.set('approve:swapSent', swapSent);
     const army = this.armyDue();
     if (army) {
       out.push({ html: armyText(army, { swarm: this.swarmFn() }), keyboard: this.makeArmy(army) });
@@ -394,6 +500,33 @@ export class Approvals {
     return teams.map((t, i) => ({ html: teamText(t, { title: `Team ${i + 1} of ${teams.length} — every member a proven edge`, swarm: i === 0 ? swarm : null }), keyboard: this.make(t) }));
   }
 
+  /** a swap was approved: checked again (the newcomer still in the army, the member still benched), then swapped */
+  async tapSwap(all, o, authority) {
+    const m = o.members[0];
+    const inArmy = (this.armyFn()?.members ?? []).find((x) => x.id === m.id);
+    const still = this.benched().some((b) => b.labId === o.out.labId);
+    const deployed = new Set((this.deploymentsFn() ?? []).map((d) => d.spec?.name));
+    let why = null;
+    if (!inArmy) why = `<b>${e(m.name.split(' · ')[0])}</b> is no longer in the army on the latest candles.`;
+    else if (!still) why = `<b>${e(o.out.name.split(' · ')[0])}</b> is back in action — nothing to replace.`;
+    else if (deployed.has(m.name)) why = `<b>${e(m.name.split(' · ')[0])}</b> is already deployed.`;
+    else if (!this.swapFn) why = 'Swapping is not available right now.';
+    if (why) {
+      o.done = 'refused: things changed';
+      this.save(all);
+      return card([head('⛔', 'Not swapped', why), note('Send /army for the army as it stands now.')]);
+    }
+    const res = await this.swapFn({ ...m, assigned: inArmy.assigned ?? m.assigned, regimes: inArmy.regimes ?? m.regimes }, authority, o.out);
+    o.done = `swapped in, ${authority === 'tested' ? 'trade as tested' : 'council decides'}`;
+    this.save(all);
+    const sw = this.swarmFn();
+    return card([
+      head('🔁', 'Swapped', `<b>${e(m.name.split(' · ')[0])}</b> takes the place of <b>${e(o.out.name.split(' · ')[0])}</b> · who decides: <b>${authority === 'tested' ? 'the strategy, as tested' : 'the council'}</b>`),
+      res?.coins ? section('⚔️ The swarm', bullets([`Trades ${e(res.coins.join(', '))}`, `Up to ${res.maxOpen} positions at once`])) : null,
+      section('What happens now', bullets([sw?.running ? `The swarm is running (${sw.mode === 'live' ? '<b>LIVE</b>' : 'paper'}) — it trades from the next signal` : 'The swarm is <b>stopped</b> — start it in Novus Ordo for it to trade', 'It starts on probation at ¼ size; full size after 12 live trades on track'])),
+    ]);
+  }
+
   /** a button was tapped: deploy (or not), and say what was done */
   async tap(data) {
     const m = /^nd:([0-9a-f]{12}):([ctx])$/.exec(String(data));
@@ -401,7 +534,7 @@ export class Approvals {
     const [, token, what] = m;
     const all = this.offers();
     const o = all[token];
-    const again = o?.kind === 'star' ? '/stars' : o?.kind === 'army' ? '/army' : '/teams';
+    const again = o?.kind === 'star' ? '/stars' : o?.kind === 'army' || o?.kind === 'swap' ? '/army' : '/teams';
     if (!o) return card([head('⌛', 'That offer has lapsed'), note('Send /teams or /stars for what qualifies now.')]);
     if (o.done) return card([head('ℹ️', 'Already answered', e(o.done))]);
     if (this.now() - o.at > OFFER_TTL) return card([head('⌛', 'That offer has lapsed', 'It is more than three days old — the edge finder has moved on.'), note(`Send ${again} for what qualifies now.`)]);
@@ -410,6 +543,7 @@ export class Approvals {
       this.save(all);
       return card([head('✖️', 'Not deployed'), note(`Nothing changed. Send ${again} to see it again.`)]);
     }
+    if (o.kind === 'swap') return this.tapSwap(all, o, what === 't' ? 'tested' : 'council');
     // checked again now: a team's members must still be proven edges in today's pool; a star must still be proven and over 200 %
     const star = o.kind === 'star';
     const isArmy = o.kind === 'army';

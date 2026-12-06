@@ -24,6 +24,9 @@ import { newBook, recordClose, RISK_DEFAULTS, riskGate, shiftBook, sizeTrade, up
 import { atrOf, dailyTrendOf, manageTrend, Shadow, TREND_AGENT_DEFAULTS, trendCandidate } from './agents.mjs';
 import { entryStyle, MicroWatch, microVote } from './micro.mjs';
 import { settleEntry, settleTrade } from './settle.mjs';
+import { PaperArmy } from './paperArmy.mjs';
+import { TapeBars } from './tapeBars.mjs';
+import { REGIME_WORDS, regimeNow } from '../../src/lab/regime.ts';
 import { liveDirection, liveMarket, liveSignal, manageLab, specNeeds } from '../../src/lab/live.ts';
 import { alignFunding, spliceCandles } from '../lab/lab.mjs';
 
@@ -88,7 +91,7 @@ export class CryptoSwarm {
    * @param o.db { get(key), set(key, value) }
    * @param o.emit (channel, payload) => void — 'state' and 'event' to the app
    */
-  constructor({ ccxt, db, emit = () => {}, now = Date.now, log = () => {}, labDeployed = () => [], onClosed = () => {}, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+  constructor({ ccxt, db, emit = () => {}, now = Date.now, log = () => {}, labDeployed = () => [], labShadow = () => [], onShadow = () => {}, onClosed = () => {}, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
     this.ccxt = ccxt;
     /** waiting for a resting entry to fill (tests pass their own) */
     this.sleep = sleep;
@@ -96,6 +99,10 @@ export class CryptoSwarm {
     this.onClosed = onClosed;
     /** the Strategy Lab's strategies deployed into this swarm */
     this.labDeployed = labDeployed;
+    /** the scalping army's recruits, paper-traded live on every coin (paperArmy.mjs): [{ id, name, spec, tfH, blocked }] */
+    this.labShadow = labShadow;
+    /** their records, for the edge finder (a second route to proven) */
+    this.onShadow = onShadow;
     this.db = db;
     this.emitFn = emit;
     this.now = now;
@@ -108,6 +115,7 @@ export class CryptoSwarm {
     this.liveBook = db.get('cswarm:liveBook') ?? null;
     this.positions = db.get('cswarm:positions') ?? [];
     this.samples = db.get('cswarm:samples') ?? [];
+    this.paperArmy = new PaperArmy({ feeBps: this.cfg.feeBps, slipBps: this.cfg.slippageBps }, db.get('cswarm:paperArmy'));
     /** per deployed Lab strategy: signals, trades taken, signals blocked (and what they would have made), signals refused because the coin was taken */
     this.labBook = db.get('cswarm:labBook') ?? {};
     this.lines = [];
@@ -341,7 +349,7 @@ export class CryptoSwarm {
 
   setupCoin(coin) {
     const c = this.cfg;
-    const cs = { coin, symbol: symbolFor(coin, c.exchangeId), sid: `cswarm-${coin}`, price: NaN, funding: null, daily: null, dailyAt: 0, hourly: [], hourlyAt: 0, lastBar: 0, lab: {}, labLast: {}, engines: {}, busy: false, feed: 'connecting', feedError: null, micro: new MicroWatch() };
+    const cs = { coin, symbol: symbolFor(coin, c.exchangeId), sid: `cswarm-${coin}`, price: NaN, funding: null, daily: null, dailyAt: 0, hourly: [], hourlyAt: 0, lastBar: 0, lab: {}, labLast: {}, engines: {}, busy: false, feed: 'connecting', feedError: null, micro: new MicroWatch(), tape: new TapeBars(), shadowLast: {} };
     const eq = this.equity() > 0 ? this.equity() : c.paperStartUsd;
     for (const agent of ['auction']) {
       if (!c.agents[agent]) continue;
@@ -359,6 +367,9 @@ export class CryptoSwarm {
     const cs = this.coins.get(coin);
     if (!cs || !this.running) return;
     if (m.kind === 'status') {
+      // candles from the stream count only while it is open without a break (tapeBars.mjs)
+      if (m.state === 'open' && cs.feed !== 'open') cs.tape.opened(this.now());
+      else if (m.state !== 'open') cs.tape.broke();
       cs.feed = m.state;
       cs.feedError = m.error ?? null;
       if (m.state === 'error') this.sayOnce(`feed:${coin}`, 'guardian', `${coin} market data: ${m.error}`, 'warn', 5 * MIN);
@@ -374,7 +385,11 @@ export class CryptoSwarm {
       cs.bookAt = this.now();
     }
     else if (m.kind === 'liquidations') cs.micro.onLiquidations(m.items);
-    else if (m.kind === 'trades') for (const t of m.trades) cs.micro.onTrade(t);
+    else if (m.kind === 'trades')
+      for (const t of m.trades) {
+        cs.micro.onTrade(t);
+        cs.tape.onTrade(t.t, t.p, t.q);
+      }
     for (const [agent, e] of Object.entries(cs.engines)) {
       if (m.kind === 'book') e.onBook(m.bids, m.asks);
       else if (m.kind === 'liquidations') e.onLiquidations(m.items);
@@ -444,6 +459,7 @@ export class CryptoSwarm {
   tick() {
     if (!this.running) return;
     const now = this.now();
+    if (this.paperArmy.open.length) this.paperArmy.tick((coin) => this.coins.get(coin)?.price, now);
     for (const [coin, cs] of this.coins) for (const [agent, e] of Object.entries(cs.engines)) this.handle(coin, agent, e.tick(now));
     if (now - this.lastState >= 1000) this.pushState();
   }
@@ -502,6 +518,19 @@ export class CryptoSwarm {
       for (const cs of this.coins.values()) for (const e of Object.values(cs.engines)) e.liveBalance = eq;
     }
     if (now - (this.trainedAt ?? 0) >= 10 * MIN) await this.retrain();
+    // the recruits' live paper records go to the edge finder every five minutes (a second route to proven)
+    if (now - (this.shadowAt ?? 0) >= 5 * MIN) {
+      this.shadowAt = now;
+      const ids = new Set((this.labShadow() ?? []).map((r) => r.id));
+      if (ids.size) this.paperArmy.keepOnly(ids);
+      const recs = this.paperArmy.records(now);
+      if (Object.keys(recs).length)
+        try {
+          this.onShadow(recs);
+        } catch (err) {
+          this.logFn('warn', `paper records: ${err?.message ?? err}`);
+        }
+    }
     this.persist();
   }
 
@@ -513,14 +542,17 @@ export class CryptoSwarm {
    */
   async labTick(cs, now) {
     const strategies = this.labDeployed().filter((d) => !d.coins?.length || d.coins.includes(cs.coin));
-    if (!strategies.length) return;
-    for (const tfH of [...new Set(strategies.map((d) => d.tfH))]) {
+    // the scalping army's recruits: paper-traded on every coin the swarm watches, never with an order
+    const recruits = (this.labShadow() ?? []).filter((r) => r?.id && r.spec && Number.isFinite(r.tfH));
+    if (!strategies.length && !recruits.length) return;
+    for (const tfH of [...new Set([...strategies, ...recruits].map((d) => d.tfH))]) {
       const tf = tfH === 24 ? '1d' : tfH < 1 ? `${Math.round(tfH * 60)}m` : `${tfH}h`;
       // look again soon enough to catch each candle's close: every minute on 15-minute candles, every ten on daily ones
       const every = Math.min(10 * MIN, Math.max(MIN, (tfH * HOUR) / 15));
       const L = (cs.lab[tfH] ??= { bars: [], at: 0, want: 0 });
       const mine = strategies.filter((x) => x.tfH === tfH);
-      const needs = mine.map((d) => specNeeds(d.spec));
+      const mineR = recruits.filter((x) => x.tfH === tfH);
+      const needs = [...mine, ...mineR].map((d) => specNeeds(d.spec));
       const want = labBarsFor(tfH, needs.some((x) => x.features));
       try {
         // the first look, or a newly deployed strategy that needs a longer history than is held
@@ -529,8 +561,12 @@ export class CryptoSwarm {
           L.at = now;
           L.want = want;
         } else if (now - L.at >= every) {
-          const fresh = await this.ccxt.ohlcv(this.cfg.exchangeId, cs.symbol, tf, 10);
           const last = L.bars[L.bars.length - 1]?.time ?? 0;
+          // the candles since, built from the live trade stream (no request at all) when it covered them
+          // without a break — and from the exchange every ten minutes anyway, to keep the two in step
+          const tape = now - (L.restAt ?? 0) < 10 * MIN ? cs.tape?.closedSince(tfH * HOUR, last, now) : null;
+          const fresh = tape ?? (await this.ccxt.ohlcv(this.cfg.exchangeId, cs.symbol, tf, 10));
+          if (!tape) L.restAt = now;
           L.bars = [...L.bars.filter((b) => b.time < (fresh[0]?.time ?? Infinity)), ...fresh].filter((b, i, a) => i === 0 || b.time > a[i - 1].time).slice(-want);
           L.at = now;
           if ((L.bars[L.bars.length - 1]?.time ?? 0) <= last) continue;
@@ -545,6 +581,15 @@ export class CryptoSwarm {
       const btc = needs.some((x) => x.bench) && cs.coin !== 'BTC' ? await this.labBench(tfH, tf, now) : null;
       const funding = needs.some((x) => x.funding) ? await this.labFunding(cs, closed, tfH, now) : null;
       const market = liveMarket(cs.coin, tfH, closed, { btc, funding });
+      // the market's regime now (regime.ts): each strategy sits out the regimes it lost in on data it never saw
+      const regime = regimeNow(closed);
+      for (const r of mineR) {
+        if (this.paperArmy.isOpen(r.id, cs.coin) || (regime && r.blocked?.includes(regime))) continue;
+        const sig = liveSignal(r.spec, market);
+        if (!sig || sig.bar <= (cs.shadowLast[r.id] ?? 0)) continue;
+        cs.shadowLast[r.id] = sig.bar;
+        this.paperArmy.enter(r.id, cs.coin, sig, Number.isFinite(cs.price) ? cs.price : sig.price, (r.spec.exit?.maxBars ?? 12) * tfH * HOUR, now);
+      }
       for (const d of mine) {
         // a breath between strategies: one slow calculation (a learned rule on many candles) never holds up the app
         await new Promise((r) => setImmediate(r));
@@ -558,6 +603,11 @@ export class CryptoSwarm {
         const sig = liveSignal(d.spec, market);
         if (!sig || sig.bar <= (cs.labLast[d.id] ?? 0)) continue;
         cs.labLast[d.id] = sig.bar;
+        const block = d.spec.regimeBlock;
+        if (regime && Array.isArray(block) && block.includes(regime)) {
+          this.sayOnce(`regime:${d.id}:${cs.coin}`, 'lab', `${cs.coin}: “${String(d.spec.name).split(' · ')[0]}” sits this one out — the market is ${REGIME_WORDS[regime]}, where it lost on data it never saw`, 'info', 60 * MIN);
+          continue;
+        }
         const price = Number.isFinite(cs.price) ? cs.price : sig.price;
         const shift = price - sig.price;
         const stats = d.stats ? ` (tested: Sharpe ${d.stats.sharpe.toFixed(2)}, t ${d.stats.t.toFixed(1)}, ${d.stats.verdict})` : '';
@@ -1217,6 +1267,7 @@ export class CryptoSwarm {
     if (this.liveBook) this.db.set('cswarm:liveBook', this.liveBook);
     this.db.set('cswarm:positions', this.positions.map(({ closing: _c, syncing: _s, ...p }) => p));
     this.db.set('cswarm:samples', this.samples);
+    this.db.set('cswarm:paperArmy', this.paperArmy);
   }
 
   state() {

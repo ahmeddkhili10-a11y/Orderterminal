@@ -50,8 +50,8 @@ const MARKETS = { 'BTC/USDT': { symbol: 'BTC/USDT' } };
 const svcWith = (script, o = {}) => {
   const f = fakeLib(script);
   const svc = new CcxtService({ list: () => [] }, { lib: f.lib });
-  svc.marketsMs = o.marketsMs ?? 60;
-  svc.readMs = o.readMs ?? 60;
+  svc.marketsMs = o.marketsMs ?? 250;
+  svc.readMs = o.readMs ?? 250;
   svc.retryMs = o.retryMs ?? 10;
   return { svc, made: f.made };
 };

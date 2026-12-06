@@ -51,6 +51,8 @@ export interface StrategySpec {
   metaNet?: [number, number];
   /** the split, once tested: coin → share of the money (sums to 1) */
   coinWeights?: Record<string, number>;
+  /** deployed: the market regimes it sits out live, where it lost on data it never saw (regime.ts) */
+  regimeBlock?: ('calm-range' | 'calm-trend' | 'wild-range' | 'wild-trend')[];
 }
 export type Combine = 'all' | 'majority' | 'any' | 'switch' | 'then';
 export interface Sizing {

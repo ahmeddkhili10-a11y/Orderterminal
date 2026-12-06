@@ -10,7 +10,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, promises as fsp } from 'node:fs';
 import { join } from 'node:path';
-import { STYLE_MAP } from '../../src/lab/flow.ts';
+import { buildSpec, STYLE_MAP } from '../../src/lab/flow.ts';
 import { FARM_DEFAULTS } from '../../src/lab/farm.ts';
 
 export const LAB_DEFAULTS = {
@@ -478,7 +478,7 @@ export class LabService {
       const beat = typeof SharedArrayBuffer === 'function' ? new SharedArrayBuffer(4) : null;
       this.farmBeat = beat ? { arr: new Int32Array(beat), last: 0 } : null;
       const packedC = packMarkets(r.confirm ?? {});
-      w.postMessage({ type: 'start', cfg: next, saveText: this.farmSavedText(), markets: packed.markets, confirm: packedC.markets, deployed: this.fleetOf(), costs: this.testCosts(), beat }, [...packed.transfer, ...packedC.transfer]);
+      w.postMessage({ type: 'start', cfg: next, saveText: this.farmSavedText(), markets: packed.markets, confirm: packedC.markets, deployed: this.fleetOf(), bench: this.benchNames ?? [], costs: this.testCosts(), beat }, [...packed.transfer, ...packedC.transfer]);
       this.farmBegan = this.now();
       // fresher candles every so often: the survivors' and the fleet's forward tests move on
       this.farmSchedule();
@@ -646,6 +646,38 @@ export class LabService {
       });
     }, delayMs);
     t.unref?.();
+  }
+
+  /** the army's recruits' live paper records from the swarm (paperArmy.mjs): the edge finder weighs them */
+  farmShadow(records) {
+    if (!records || typeof records !== 'object') return;
+    this.farmW?.postMessage({ type: 'shadow', records });
+  }
+
+  /** the army's benched members (rotation, approve.mjs): the edge finder picks the army again without them */
+  farmBench(names) {
+    const list = [...new Set((names ?? []).map(String))].sort();
+    if ((this.benchNames ?? []).join('\n') === list.join('\n')) return;
+    this.benchNames = list;
+    this.farmW?.postMessage({ type: 'bench', names: list });
+  }
+
+  /** the army's recruits, for the swarm to paper-trade live: their rules, their pace, the regimes they sit out */
+  armyShadow() {
+    const rs = this.farmState().armyRecruits ?? [];
+    const key = rs.map((r) => `${r.id}:${(r.regimes?.blocked ?? []).join('+')}`).join(',');
+    if (this.shadowKey === key) return this.shadowList;
+    const out = [];
+    for (const r of rs) {
+      try {
+        out.push({ id: r.id, name: r.name, spec: { ...buildSpec(r.flow).spec, name: r.name }, tfH: r.tfH, blocked: r.regimes?.blocked ?? [] });
+      } catch {
+        /* a recruit whose rules cannot be built is not paper-traded */
+      }
+    }
+    this.shadowKey = key;
+    this.shadowList = out;
+    return out;
   }
 
   /** the swarm's deployed strategies changed: the edge finder watches them */

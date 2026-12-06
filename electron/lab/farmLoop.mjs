@@ -86,6 +86,9 @@ export function createFarmRunner(post, o = {}) {
         } else if (farm.stopsPending()) {
           // strategies found before their stop distances were kept: read again, a few at a time (how they fit your account)
           farm.stopsSome(150);
+        } else {
+          // strategies found before their per-coin and regime records were kept: worked out again, a few at a time
+          farm.enrichSome(150);
         }
         farm.step();
       } catch (err) {
@@ -122,6 +125,7 @@ export function createFarmRunner(post, o = {}) {
         farm.setConfirm(toMarkets(msg.confirm));
         deployed = msg.deployed ?? [];
         farm.checkFleet(deployed);
+        farm.setBench(msg.bench ?? []);
         note = "";
         running = true;
         send(true);
@@ -145,6 +149,13 @@ export function createFarmRunner(post, o = {}) {
         farm.pin(msg.id, msg.on);
         send();
         save();
+      } else if (msg.type === "shadow" && farm) {
+        // the swarm's live paper records of the army's recruits: a second route to proven (or to faded)
+        if (farm.setShadow(msg.records ?? {})) save();
+        send();
+      } else if (msg.type === "bench" && farm) {
+        // the army's benched members: the army is picked again without them
+        if (farm.setBench(msg.names ?? [])) send();
       } else if (msg.type === "fleet" && farm) {
         deployed = msg.deployed ?? [];
         farm.checkFleet(deployed);

@@ -667,6 +667,88 @@ describe('the scalping army on the phone', () => {
     expect(await ap.tap(`nd:${t2}:c`)).toMatch(/The army has changed since this offer/);
   });
 
+  it('each member on its own coins, with the regimes it sits out', () => {
+    const a = army();
+    a.members[0] = { ...a.members[0], coins: ['BTC', 'ETH', 'SOL'], assigned: ['SOL'], regimes: { blocked: ['wild-range'] } };
+    const html = armyText(a);
+    expect(html).toMatch(/1-minute · SOL · 25% of the risk/);
+    expect(html).toMatch(/sits out: volatile and ranging/);
+    expect(html).toMatch(/no two members wait on each other for a coin/);
+  });
+
+  it('rotation: a member paused for drifting is benched, the next proven one is offered in its place, and a tap swaps it in', async () => {
+    const db = new Map();
+    db.set('army:deployed', { at: 1, members: ['a', 'b', 'c'].map((id) => ({ name: `Scalper ${id} · x`, labId: `L${id}` })), out: [] });
+    const deps = ['a', 'b', 'c'].map((id) => ({ id: `L${id}`, on: true, pausedBy: null, spec: { name: `Scalper ${id} · x` } }));
+    let a = army(['a', 'b', 'c']);
+    const benched = [];
+    const swaps = [];
+    let t = 1_000_000;
+    const ap = new Approvals({
+      db: { get: (k) => db.get(k), set: (k, v) => db.set(k, v) },
+      teams: () => [],
+      deployed: () => deps.map((d) => d.spec.name),
+      deploy: async () => {},
+      army: () => a,
+      deployArmy: async () => ({ coins: [], maxOpen: 4 }),
+      deployments: () => deps,
+      bench: (names) => benched.push(names),
+      swap: async (m, auth, out) => (swaps.push({ name: m.name, auth, out: out.name, assigned: m.assigned, blocked: m.regimes?.blocked }), { coins: ['BTC', 'AVAX'], maxOpen: 3 }),
+      swarm: () => ({ running: true, mode: 'paper' }),
+      now: () => t,
+    });
+    // all on: nothing benched, nothing offered — and the deployed army is not offered again for e
+    expect(ap.check()).toEqual([]);
+    expect(benched.at(-1)).toEqual([]);
+    // paused by you: your decision, left alone
+    deps[1] = { ...deps[1], on: false, pausedBy: 'you' };
+    expect(ap.check()).toEqual([]);
+    // paused by the health check: benched — the edge finder is told, and leaves b out; e steps up
+    deps[1] = { ...deps[1], on: false, pausedBy: 'health' };
+    expect(ap.check()).toEqual([]);
+    expect(benched.at(-1)).toEqual(['Scalper b · x']);
+    a = army(['a', 'c', 'e']);
+    a.members[2] = { ...a.members[2], assigned: ['AVAX'], regimes: { blocked: ['calm-range'] } };
+    const out = ap.check();
+    expect(out).toHaveLength(1);
+    expect(out[0].html).toMatch(/An army member needs replacing[\s\S]*Scalper b<\/b> was paused/);
+    expect(out[0].html).toMatch(/Its coins +AVAX/);
+    expect(out[0].html).toMatch(/Sits out +calm and ranging/);
+    // offered once a day at most
+    expect(ap.check()).toEqual([]);
+    const token = /nd:([0-9a-f]{12}):t/.exec(JSON.stringify(out[0].keyboard))[1];
+    const done = await ap.tap(`nd:${token}:t`);
+    expect(swaps).toEqual([{ name: 'Scalper e · x', auth: 'tested', out: 'Scalper b · x', assigned: ['AVAX'], blocked: ['calm-range'] }]);
+    expect(done).toMatch(/Swapped[\s\S]*Scalper e<\/b> takes the place of <b>Scalper b/);
+    expect(await ap.tap(`nd:${token}:t`)).toMatch(/Already answered/);
+  });
+
+  it('rotation: a retired member is replaced too; a swap is refused if the member came back or the newcomer left the army', async () => {
+    const db = new Map();
+    db.set('army:deployed', { at: 1, members: ['a', 'b'].map((id) => ({ name: `Scalper ${id} · x`, labId: `L${id}` })), out: [] });
+    let deps = [{ id: 'La', on: true, spec: { name: 'Scalper a · x' } }];
+    let a = army(['a', 'e', 'f']);
+    const swaps = [];
+    let t = 1_000_000;
+    const ap = new Approvals({ db: { get: (k) => db.get(k), set: (k, v) => db.set(k, v) }, teams: () => [], deployed: () => deps.map((d) => d.spec.name), deploy: async () => {}, army: () => a, deployments: () => deps, swap: async (m) => swaps.push(m.name), now: () => t });
+    const out = ap.check();
+    const swap = out.filter((x) => /needs replacing/.test(x.html));
+    expect(swap).toHaveLength(1);
+    expect(swap[0].html).toMatch(/Scalper b<\/b> was retired/);
+    const token = /nd:([0-9a-f]{12}):c/.exec(JSON.stringify(swap[0].keyboard))[1];
+    // the newcomer is no longer in the army
+    a = army(['a', 'f']);
+    expect(await ap.tap(`nd:${token}:c`)).toMatch(/Not swapped[\s\S]*no longer in the army/);
+    // a day on, offered again (f now), but b comes back before the tap
+    t += 86_400_001;
+    const again = ap.check().filter((x) => /needs replacing/.test(x.html));
+    expect(again[0].html).toMatch(/Scalper f/);
+    deps = [...deps, { id: 'Lb', on: true, spec: { name: 'Scalper b · x' } }];
+    const t2 = /nd:([0-9a-f]{12}):c/.exec(JSON.stringify(again[0].keyboard))[1];
+    expect(await ap.tap(`nd:${t2}:c`)).toMatch(/back in action/);
+    expect(swaps).toEqual([]);
+  });
+
   it('/army while it forms: who is in, and what the recruits still need', () => {
     const ap = new Approvals({ db: { get: () => undefined, set: () => {} }, teams: () => [], deployed: () => [], deploy: async () => {}, army: () => ({ ...army(['a', 'b']), ready: false, sharpe: 1.1 }), recruits: () => [{ id: 'r', name: 'VWAP band · r', style: 'scalp5', coins: ['BTC'], stage: 'proving', winRate: 0.66, trades: 90, missing: ['12 of 25 fresh-data trades'] }] });
     const [msg] = ap.armyPool();

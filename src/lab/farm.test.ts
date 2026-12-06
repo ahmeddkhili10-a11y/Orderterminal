@@ -617,6 +617,20 @@ describe('significance allows for every bot tried', () => {
     expect(st.army!.key).toBe(a.key);
     expect(st.armyRecruits!.map((r) => r.id)).toEqual(['r1']);
     expect(st.armyRecruits![0].missing.join()).toMatch(/12 of 25 fresh-data trades/);
+    // every member on coins of its own where it can be
+    const own = a.members.map((m) => m.assigned ?? []);
+    expect(own.every((c) => c.length >= 1)).toBe(true);
+    expect(a.coins).toEqual([...new Set(own.flat())]);
+    // rotation: a benched member (paused for drifting, retired) is left out, and the army is picked again without it
+    const lead = a.members[0];
+    expect(farm.setBench([lead.name])).toBe(true);
+    expect(farm.setBench([lead.name])).toBe(false);
+    const without = farm.army()!;
+    expect(without.members.map((m) => m.id)).not.toContain(lead.id);
+    expect(without.members.length).toBeGreaterThanOrEqual(2);
+    // its stand-in keeps the place when it comes back (the army holds still)
+    farm.setBench([]);
+    expect(farm.army()!.members.map((m) => m.id).sort()).toEqual(without.members.map((m) => m.id).sort());
     // fewer than three proven scalpers: forming, not ready
     farm.survivors = farm.survivors.filter((x) => ['a1', 'a2', 'i1'].includes(x.id));
     const small = farm.army(true)!;

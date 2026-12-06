@@ -45,6 +45,7 @@
 // The selection is on the training years only; the unseen 30 % is a gate it
 // passes or fails, never a score it is bred for. Every bot tried is counted,
 // and the "chance it is real" of each survivor allows for all of them.
+import { regimeBook, type RegimeBook, type RegimeKey } from "./regime";
 import {
   buildSpec,
   checkFlow,
@@ -314,6 +315,12 @@ export interface Survivor {
   daily?: { d0: number; r: number[] };
   /** its result in the vault, the moment it was found (its fresh-data record starts with this) */
   vault?: { bars: number; trades: number; ret: number; days: number };
+  /** its result on each coin on the unseen data: which coins it is best on (an army member trades those) */
+  perCoin?: CoinResult[];
+  /** its record by market regime on the unseen data, and the regimes it sits out live (regime.ts) */
+  regimes?: RegimeBook;
+  /** its live paper record in the crypto swarm (scalping recruits, on every coin the swarm trades): a second route to proven */
+  shadow?: ShadowRecord;
   /** the equity curve over the whole history, thinned (for the panel) */
   curve: number[];
   split: number;
@@ -458,6 +465,12 @@ export interface Team {
     /** what deploying it means in plain numbers */
     card?: DeployCard;
     confirmed?: boolean;
+    /** the regimes it sits out live */
+    regimes?: { blocked: RegimeKey[] };
+    /** army members: the coins it trades in the army (its best, kept apart from the other members' where possible) */
+    assigned?: string[];
+    /** its result on each coin on the unseen data */
+    perCoin?: CoinResult[];
   }[];
   /** the team as one portfolio over the days every member has */
   sharpe: number;
@@ -498,6 +511,26 @@ export interface Army {
   solo: { name: string; sharpe: number; maxDD: number };
 }
 
+/** a strategy's result on one coin, on the unseen data */
+export interface CoinResult {
+  coin: string;
+  trades: number;
+  ret: number;
+  winRate: number;
+}
+
+/** a strategy's live paper record in the swarm */
+export interface ShadowRecord {
+  trades: number;
+  ret: number;
+  winRate: number;
+  /** a year's Sharpe from its daily paper results */
+  sharpe: number;
+  days: number;
+  /** when the swarm last reported it */
+  at: number;
+}
+
 /** a scalping strategy on its way to the army, and what it still needs */
 export interface ArmyRecruit {
   id: string;
@@ -508,6 +541,11 @@ export interface ArmyRecruit {
   winRate?: number;
   trades: number;
   missing: string[];
+  /** what the swarm needs to paper-trade it live (the second route to proven) */
+  flow: Flow;
+  tfH: number;
+  shadow?: ShadowRecord;
+  regimes?: { blocked: RegimeKey[] };
 }
 
 /** a pace waiting for a proven edge */
@@ -517,6 +555,43 @@ export interface TeamWait {
   proven: number;
   /** the closest candidate, and what it still lacks */
   best: { name: string; trades: number; ret: number; missing: string[] } | null;
+}
+
+/** each coin's result on the unseen data */
+export function perCoinOf(per: { m: { coin: string }; bt: { trades: { ret: number }[]; rets: ArrayLike<number> } }[]): CoinResult[] {
+  return per.map((q) => {
+    const n = q.bt.trades.length;
+    let ret = 0;
+    for (let i = 0; i < q.bt.rets.length; i++) ret += q.bt.rets[i];
+    return { coin: q.m.coin, trades: n, ret, winRate: n ? q.bt.trades.filter((t) => t.ret > 0).length / n : 0 };
+  });
+}
+
+/**
+ * The army's coins, shared out: each member in turn (the best first) takes its best coin no other
+ * member has yet — best by its own result there on the unseen data, a coin it lost on never
+ * chosen — until each has two, or the coins run out. A member left with none (every coin it earns
+ * on is taken) shares its best one. Without per-coin results, its own coins in order stand in.
+ */
+export function assignCoins(members: { id: string; coins: string[]; perCoin?: CoinResult[] }[], per = 2): Record<string, string[]> {
+  const ranked = members.map((m) => {
+    const pc = m.perCoin?.length ? m.perCoin : m.coins.map((coin, i) => ({ coin, trades: 1, ret: 1 / (i + 1), winRate: 0 }));
+    return pc.filter((c) => c.ret > 0 && m.coins.includes(c.coin)).sort((a, b) => b.ret - a.ret).map((c) => c.coin);
+  });
+  const out: Record<string, string[]> = Object.fromEntries(members.map((m) => [m.id, [] as string[]]));
+  const taken = new Set<string>();
+  for (let round = 0; round < per; round++)
+    members.forEach((m, i) => {
+      const c = ranked[i].find((x) => !taken.has(x));
+      if (c) {
+        taken.add(c);
+        out[m.id].push(c);
+      }
+    });
+  members.forEach((m, i) => {
+    if (!out[m.id].length) out[m.id] = ranked[i].slice(0, 1).length ? ranked[i].slice(0, 1) : m.coins.slice(0, 1);
+  });
+  return out;
 }
 
 /** what is saved between sessions */
@@ -1719,6 +1794,8 @@ export class Farm {
       },
       daily: dailyOf(run.rets, run.times),
       stops: stopQuantiles(run.trades) ?? null,
+      perCoin: perCoinOf(run.per),
+      regimes: regimeBook(run.per),
       summary: built.summary,
       curve,
       split: Math.min(
@@ -2371,7 +2448,8 @@ export class Farm {
     const f = next.forward;
     const missing: string[] = [];
     if (!next.sig && !next.confirmed) missing.push(next.confirm ? "not significant, and not confirmed on new coins" : "not yet significant on the unseen data (it is re-tested on new coins once proven)");
-    if (!f || f.trades < PROVEN_TRADES) missing.push(`${f?.trades ?? 0} of ${PROVEN_TRADES} fresh-data trades`);
+    const sh = next.shadow;
+    if (!f || f.trades < PROVEN_TRADES) missing.push(`${f?.trades ?? 0} of ${PROVEN_TRADES} fresh-data trades${sh ? ` (or live paper: ${sh.trades} of ${PROVEN_TRADES}, ${sh.ret >= 0 ? "+" : ""}${(sh.ret * 100).toFixed(1)} %)` : ""}`);
     else if (!(f.ret > 0)) missing.push("not in profit on fresh data");
     else if (next.stage !== "proven") missing.push(`fresh-data Sharpe ${f.sharpe.toFixed(2)} (needs 0.75)`);
     return missing;
@@ -2404,7 +2482,7 @@ export class Farm {
     const was = new Set(this.armyIds);
     const quality = (x: Survivor) => Math.max(0, x.oos.sharpe) * (0.5 + (Number.isFinite(x.oos.winRate) ? x.oos.winRate : 0.5)) * (x.forward && x.forward.ret > 0 ? 1.1 : 1) * (was.has(x.id) ? 1.1 : 1);
     const cands = this.survivors
-      .filter((x) => paceIdOf(x.style) === "scalp" && provenEdge(x) && (x.daily || x.forward?.daily))
+      .filter((x) => paceIdOf(x.style) === "scalp" && provenEdge(x) && (x.daily || x.forward?.daily) && !this.bench.has(x.name))
       .sort((a, b) => quality(b) - quality(a))
       .slice(0, 40);
     const maps = new Map(cands.map((x) => [x.id, dayMap(x)]));
@@ -2486,6 +2564,7 @@ export class Farm {
       return null;
     }
     const top = best.each.reduce((p, e, i) => (e.sharpe > best!.each[p].sharpe ? i : p), 0);
+    const assigned = assignCoins(chosen);
     const trades = chosen.reduce((p, m) => p + (m.oos.trades ?? 0), 0);
     const won = chosen.reduce((p, m) => p + (Number.isFinite(m.oos.winRate) ? m.oos.winRate * (m.oos.trades ?? 0) : 0), 0);
     const counted = chosen.reduce((p, m) => p + (Number.isFinite(m.oos.winRate) ? m.oos.trades ?? 0 : 0), 0);
@@ -2512,6 +2591,10 @@ export class Farm {
         dsr: m.dsr,
         card: deployCard(m, this.fitOf(m)),
         confirmed: m.confirmed,
+        regimes: m.regimes ? { blocked: m.regimes.blocked } : undefined,
+        perCoin: m.perCoin,
+        // its own coins in the army: its best, kept apart from the other members' where possible
+        assigned: assigned[m.id],
       })),
       sharpe: best.sharpe,
       maxDD: ddOf(best.port),
@@ -2520,7 +2603,7 @@ export class Farm {
       days: best.port.length,
       winRate: counted ? won / counted : null,
       perDay: perDays.some((v) => v !== null) ? perDays.reduce<number>((p, v) => p + (v ?? 0), 0) : trades ? trades / Math.max(1, best.port.length) : null,
-      coins: [...new Set(chosen.flatMap((m) => m.coins))],
+      coins: [...new Set(chosen.flatMap((m) => assigned[m.id]))],
       solo: { name: chosen[top].name, sharpe: best.each[top].sharpe, maxDD: best.each[top].maxDD },
     };
     this.armyIds = chosen.map((m) => m.id);
@@ -2529,15 +2612,69 @@ export class Farm {
   }
   private armyAt = 0;
   private armyCache: Army | null = null;
+  /** members the swarm benched (paused for drifting, retired, swapped out): left out, so the next proven one steps up */
+  private bench = new Set<string>();
+
+  /** the benched members' names, from the swarm: the army is picked again without them */
+  setBench(names: string[]) {
+    const next = new Set((names ?? []).map(String));
+    if (next.size === this.bench.size && [...next].every((n) => this.bench.has(n))) return false;
+    this.bench = next;
+    this.armyAt = 0;
+    return true;
+  }
   private armyIds: string[] = [];
+
+  /**
+   * The swarm's live paper records of the recruits: each is kept on its strategy, and its stage
+   * read again — proven by live paper (or faded by it) takes effect at once.
+   */
+  setShadow(records: Record<string, ShadowRecord>) {
+    let changed = false;
+    for (const s of this.survivors) {
+      const r = records[s.id];
+      if (!r) continue;
+      s.shadow = r;
+      const was = s.stage;
+      this.restage(s);
+      changed ||= s.stage !== was;
+    }
+    if (changed) this.boardDirty = true;
+    this.armyAt = 0;
+    return changed;
+  }
+
+  /**
+   * Strategies found before their per-coin and regime records were kept: worked out again on the
+   * unseen data, a few at a time (a fraction of a second), so the army can share coins out and
+   * every member knows the regimes to sit out.
+   */
+  enrichSome(ms = 150): number {
+    const t0 = Date.now();
+    let n = 0;
+    for (const s of this.survivors) {
+      if ((s.perCoin && s.regimes) || this.enriched.has(s.id)) continue;
+      if (n > 0 && Date.now() - t0 >= ms) break;
+      this.enriched.add(s.id);
+      const x = this.ctxFor(s.flow);
+      if (!x) continue;
+      const run = runAll(x.ctxs, x.spec, "oos", this.costs);
+      s.perCoin = perCoinOf(run.per);
+      s.regimes = regimeBook(run.per);
+      n++;
+    }
+    if (n) this.armyAt = 0;
+    return n;
+  }
+  private enriched = new Set<string>();
 
   /** the scalping strategies closest to joining the army, and what each still needs */
   armyRecruits(): ArmyRecruit[] {
     return this.survivors
       .filter((x) => paceIdOf(x.style) === "scalp" && !provenEdge(x) && x.stage !== "faded")
       .sort((a, b) => STAGE_RANK[b.stage] - STAGE_RANK[a.stage] || (b.forward?.trades ?? 0) - (a.forward?.trades ?? 0) || b.score - a.score)
-      .slice(0, 6)
-      .map((x) => ({ id: x.id, name: x.name, style: x.style, coins: x.coins, stage: x.stage, winRate: x.oos.winRate, trades: x.oos.trades, missing: this.missingOf(x) }));
+      .slice(0, 8)
+      .map((x) => ({ id: x.id, name: x.name, style: x.style, coins: x.coins, stage: x.stage, winRate: x.oos.winRate, trades: x.oos.trades, missing: this.missingOf(x), flow: x.flow, tfH: x.tfH, shadow: x.shadow, regimes: x.regimes ? { blocked: x.regimes.blocked } : undefined }));
   }
 
   /** the stars: proven on fresh data and over 200 % a year — the best first (at most ten) */
@@ -2693,6 +2830,8 @@ export class Farm {
           dsr: m.dsr,
           card: deployCard(m, this.fitOf(m)),
           confirmed: m.confirmed,
+          regimes: m.regimes ? { blocked: m.regimes.blocked } : undefined,
+          perCoin: m.perCoin,
         })),
         sharpe,
         maxDD: ddOf(port),
@@ -2916,7 +3055,7 @@ export const keepBar = (s: Pick<Survivor, "oos">) => Math.max(0.5, 0.25 * (s.oos
  * it only on a real slide (the Sharpe under the lower bar, or no longer in profit) — and
  * a loss or a deep drop fades it, as before.
  */
-export function ladderOf(s: Pick<Survivor, "forward" | "oos"> & { stage?: Ladder }): Ladder {
+export function ladderOf(s: Pick<Survivor, "forward" | "oos"> & { stage?: Ladder; shadow?: ShadowRecord }): Ladder {
   const f = s.forward;
   if (!f || f.bars < 2) return "new";
   if (
@@ -2924,8 +3063,14 @@ export function ladderOf(s: Pick<Survivor, "forward" | "oos"> & { stage?: Ladder
     (f.trades >= PROVING_TRADES && f.maxDD > Math.max(0.12, 2 * s.oos.maxDD))
   )
     return "faded";
-  if (f.trades < PROVING_TRADES || f.ret < 0) return "incubating";
+  // live paper trading in the swarm (scalping recruits): losing there is fading too…
+  const sh = s.shadow;
+  if (sh && sh.trades >= 15 && sh.ret < 0) return "faded";
   const bar = s.stage === "proven" ? keepBar(s) : provenBar(s);
+  // …and proving itself there is a second route to proven: as many trades, in profit, as steady —
+  // while its fresh-data record is not losing
+  if (sh && sh.trades >= PROVEN_TRADES && sh.ret > 0 && sh.sharpe >= bar && f.ret >= 0) return "proven";
+  if (f.trades < PROVING_TRADES || f.ret < 0) return "incubating";
   if (f.trades >= PROVEN_TRADES && f.ret > 0 && f.sharpe >= bar) return "proven";
   return "proving";
 }
