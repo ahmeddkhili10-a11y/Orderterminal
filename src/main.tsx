@@ -1,5 +1,6 @@
 import { Component, StrictMode, useEffect, type ReactNode } from 'react';
 import { PopoutPage } from './pro/Screens';
+import { SWARM_WINDOW, SwarmWindow } from './command/SwarmWindow';
 import { switchUi } from './pro/ProBar';
 import { createRoot } from 'react-dom/client';
 import { App } from './app/App';
@@ -50,6 +51,21 @@ const simLoad = Number(params.get('simLoad'));
 if (simLoad > 1) setSimLoad(simLoad);
 
 detectSafeMode();
+
+// the window watches itself: a hold-up of over a second goes into the app's log (with what the
+// computer was doing), at most once every ten seconds — so a freeze can be traced afterwards
+try {
+  let lastStall = 0;
+  new PerformanceObserver((list) => {
+    for (const e of list.getEntries()) {
+      if (e.duration < 1000 || performance.now() - lastStall < 10_000) continue;
+      lastStall = performance.now();
+      console.warn(`[novus-stall] ${Math.round(e.duration)} ms`);
+    }
+  }).observe({ type: 'longtask', buffered: false });
+} catch {
+  /* long tasks are not measured here */
+}
 
 const embed = params.get('embed');
 // a panel popped out into its own window (see src/pro/Screens.tsx)
@@ -119,7 +135,7 @@ class Crash extends Component<{ children: ReactNode }, { error: Error | null }> 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <Crash>
-      <Gate>{popout ? <PopoutPage panelId={popout} storeKey={params.get('key') ?? popout} title={params.get('title') ?? popout} cfg={params.get('cfg')} /> : embed ? <Embed panelId={embed} params={params} /> : <App />}</Gate>
+      <Gate>{popout === SWARM_WINDOW ? <SwarmWindow /> : popout ? <PopoutPage panelId={popout} storeKey={params.get('key') ?? popout} title={params.get('title') ?? popout} cfg={params.get('cfg')} /> : embed ? <Embed panelId={embed} params={params} /> : <App />}</Gate>
     </Crash>
   </StrictMode>,
 );

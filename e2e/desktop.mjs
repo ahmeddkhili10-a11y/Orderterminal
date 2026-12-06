@@ -482,6 +482,25 @@ try {
   await page.click('.modal .x');
   await page.keyboard.press('Control+2');
   await page.waitForSelector('.cc > .cc-top', { timeout: 10_000 });
+  // ⧉ Own window: the swarm in a window of its own, the terminal back in this one — both on screen at once
+  const swWin = app.waitForEvent('window', { timeout: 30_000 });
+  await page.click('.cc-own-window');
+  const sw = await swWin;
+  await sw.waitForSelector('.swarm-window .cc > .cc-top', { timeout: 30_000 });
+  await page.waitForSelector('.pro-ws', { timeout: 10_000 });
+  const ccMain = await page.locator('.cc > .cc-top').count();
+  const swButton = await sw.locator('.cc-own-window').count();
+  expect(ccMain === 0 && swButton === 0, `(swarm in main window: ${ccMain}) ⧉ Own window: the swarm opens in its own window and the terminal shows in the main one`);
+  const winsBefore = app.windows().length;
+  const swIds = await page.evaluate(() => Promise.all([window.novus.screens.popout('swarmview', 'Crypto Swarm', {}), window.novus.screens.popout('swarmview', 'Crypto Swarm', {})]));
+  await page.waitForTimeout(500);
+  expect(swIds[0] === swIds[1] && app.windows().length === winsBefore, `(${app.windows().length - winsBefore} more) asked again, the swarm window comes forward — never a second one`);
+  const savedUi = await sw.evaluate(() => JSON.parse(localStorage.getItem('oft-settings') ?? '{}')?.state?.ui);
+  expect(savedUi === 'pro', `(saved: ${savedUi}) the swarm window does not change what the main window opens as`);
+  await sw.screenshot({ path: `${OUT}desktop-swarm-window.png` }).catch(() => undefined);
+  await sw.click('.popout-bar .chip:has-text("Back to the main window")');
+  await page.waitForSelector('.cc > .cc-top', { timeout: 15_000 });
+  expect(true, '⇤ Back to the main window: the swarm window closes and the swarm view shows in the main window again');
   // the classic order-flow look, from Settings, for the checks below
   await page.click('button[title="Settings"]');
   await page.click('.modal .chip:has-text("Classic order-flow terminal")');

@@ -25,7 +25,7 @@ export function popOut(panel: string, title: string, config: Record<string, unkn
   return desktop?.screens.popout(panel, title, config) ?? Promise.resolve(null);
 }
 
-function useScreens() {
+export function useScreens() {
   const [s, setS] = useState<ScreensState | null>(null);
   useEffect(() => {
     if (!desktop?.screens) return;
@@ -169,7 +169,7 @@ const TILES: { cell: TileCell; name: string; box: [number, number, number, numbe
 ];
 
 /** tile this window: a half, a quarter or a third of the whole screen (no banner, over the taskbar), full screen, or all pop-outs at once */
-function TileMenu({ tiled, full }: { tiled: string | null; full: boolean }) {
+export function TileMenu({ tiled, full }: { tiled: string | null; full: boolean }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {

@@ -24,6 +24,8 @@ import { desktop, type CSwarmPosition, type CSwarmState } from '../desktop/bridg
 import { startLabLink, useLab } from '../lab/store';
 import { PANEL_MAP } from '../panels/registry';
 import { takePendingDrawer } from './drawer';
+import { openSwarmWindow } from './SwarmWindow';
+import { switchUi } from '../pro/ProBar';
 import { useSettings } from '../store/settings';
 import { Canvas, font, type PointerState } from '../ui/canvas';
 import { useTicker, type PanelProps } from '../ui/controls';
@@ -505,7 +507,7 @@ const rOf = (p: CSwarmPosition) => (p.riskUsd > 0 && p.upnl !== undefined ? p.up
 
 // ---------- the screen ----------
 
-export function CommandCenter() {
+export function CommandCenter({ inWindow = false }: { inWindow?: boolean } = {}) {
   useTicker(1000);
   useEffect(() => startLabLink(), []);
   const st = useCSwarm((s) => s.state);
@@ -675,6 +677,15 @@ export function CommandCenter() {
             ))}
           </div>
         </div>
+        {!inWindow && desktop?.screens && (
+          <button
+            className="chip cc-own-window"
+            onClick={() => void openSwarmWindow().then((ok) => ok && switchUi('pro'))}
+            title="Open the swarm in a window of its own — put it on another screen or beside the terminal, and keep the terminal (edge finder, charts) open here at the same time. The swarm keeps running either way."
+          >
+            ⧉ Own window
+          </button>
+        )}
         <button className="chip cc-deploy-open" onClick={() => setDrawer('deploy')} title="Deploy Strategy Lab strategies into the swarm">
           ⇢ Deploy
         </button>

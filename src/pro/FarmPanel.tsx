@@ -925,6 +925,7 @@ function Status({ farm, now }: { farm: FarmView; now: number }) {
               {d?.building?.length ? (
                 <span data-building title="The 10-second order-flow candles are built from the trades the swarm streams while it runs (and those the charts recorded) — no exchange sells them. Breeding on them starts once a coin has a full day.">
                   {` · order flow building (${d.building.slice(0, 3).join(", ")}${d.building.length > 3 ? "…" : ""} of 24 h)`}
+                  {d.recording?.length ? ` — recording ${d.recording.join(" ")} now` : " — not recording yet (starts two minutes after Novus Ordo opens)"}
                 </span>
               ) : null}
               {d?.hl && (

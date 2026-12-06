@@ -309,7 +309,7 @@ export class CcxtService {
 
   /**
    * Start streaming trades, book and stats for one market. `emit` receives
-   * {kind:'status'|'trades'|'book'|'stats', ...}.
+   * {kind:'status'|'trades'|'book'|'stats', ...}. With `opts.tradesOnly`, only trades.
    */
   subscribe(sid, exchangeId, symbol, emit, opts = {}) {
     this.unsubscribe(sid);
@@ -350,7 +350,8 @@ export class CcxtService {
       }
       if (state.stop) return;
       status('open');
-      const loops = [this.tradeLoop(state, ex, symbol, emit, status), this.bookLoop(state, ex, symbol, emit), this.statsLoop(state, ex, symbol, emit)];
+      // trades only (the order-flow recorder): no order book, no price polling — the lightest feed there is
+      const loops = opts.tradesOnly ? [this.tradeLoop(state, ex, symbol, emit, status)] : [this.tradeLoop(state, ex, symbol, emit, status), this.bookLoop(state, ex, symbol, emit), this.statsLoop(state, ex, symbol, emit)];
       if (opts.liquidations && ex.markets[symbol].contract && ex.has.watchLiquidations) loops.push(this.liquidationLoop(state, ex, symbol, emit));
       await Promise.allSettled(loops);
     })();

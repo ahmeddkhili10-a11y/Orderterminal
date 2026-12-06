@@ -418,6 +418,8 @@ export interface FarmState {
     lateError?: string;
     /** the 10-second order flow still being built by the swarm (not enough yet to breed on): not a fault */
     building?: string[];
+    /** the coins whose 10-second order flow is being recorded now (by the swarm or the recorder) */
+    recording?: string[];
     /** the exchange asked for fewer requests: the next try waits longer */
     limited?: boolean;
     /** tested on Hyperliquid's own recent prices: for which markets, and why not for the others */

@@ -218,6 +218,26 @@ describe('tiles: no banner, edge to edge over the taskbar, never above a frozen 
     expect(s.tiled.get(a)?.cell).toBe('all');
     expect(wa.top).toBe('screen-saver');
   });
+
+  it('the crypto swarm gets one window of its own: asked again, that one comes forward (other panels may have many)', () => {
+    const { W, BrowserWindow } = fakeWindows();
+    const file = join(mkdtempSync(join(tmpdir(), 'scr-')), 'panel-windows.json');
+    const main = new W(laptop.workArea);
+    const screen = { getAllDisplays: () => [laptop, monitor], getPrimaryDisplay: () => laptop };
+    let made = 0;
+    const s = new Screens({ screen, BrowserWindow, file, mainWindow: () => main, newWindow: (_q, b) => (made++, new W(b)) });
+    const a = s.popout('swarmview', 'Crypto Swarm', {});
+    const w = BrowserWindow.getAllWindows().find((x) => x.id === a);
+    w.hide();
+    expect(s.popout('swarmview', 'Crypto Swarm', {})).toBe(a);
+    expect(w.isVisible()).toBe(true);
+    expect(made).toBe(1);
+    s.popout('heatmap', 'Heatmap', {});
+    s.popout('heatmap', 'Heatmap', {});
+    expect(made).toBe(3);
+    // closed: the next ask opens a fresh one
+    w.close();
+    expect(s.popout('swarmview', 'Crypto Swarm', {})).not.toBe(a);
+    expect(made).toBe(4);
+  });
 });
-
-

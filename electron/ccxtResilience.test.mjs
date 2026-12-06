@@ -125,3 +125,27 @@ describe('a live stream never says "connecting" for ever', () => {
     expect(made()).toBe(n);
   });
 });
+
+describe('a trades-only feed (the order-flow recorder)', () => {
+  const run = async (opts) => {
+    const { svc } = svcWith({ markets: () => MARKETS });
+    const calls = { book: 0, ticker: 0, trades: 0 };
+    const P = svc.lib.fakex.prototype;
+    P.watchOrderBook = () => (calls.book++, never());
+    P.fetchTicker = () => (calls.ticker++, { last: 1 });
+    P.watchTrades = () => (calls.trades++, never());
+    const seen = [];
+    svc.subscribe('t1', 'fakex', 'BTC/USDT', (m) => m.kind === 'status' && seen.push(m.state), opts);
+    const end = Date.now() + 2000;
+    while (!seen.includes('open') && Date.now() < end) await new Promise((r) => setTimeout(r, 5));
+    await new Promise((r) => setTimeout(r, 30));
+    svc.unsubscribe('t1');
+    return calls;
+  };
+  it('streams trades and nothing else: no order book, no price polling (a full feed asks for both)', async () => {
+    expect(await run({ tradesOnly: true })).toEqual({ book: 0, ticker: 0, trades: 1 });
+    const full = await run({});
+    expect(full.trades).toBe(1);
+    expect(full.book).toBe(1);
+  });
+});

@@ -140,6 +140,8 @@ export function App() {
   // a popped-out window sent back: the panel returns to its workspace (or to the swarm view's drawer)
   useEffect(() => {
     const off = desktop?.screens.onDock?.(({ panel, title, config }) => {
+      // the swarm's own window, brought back: the swarm view shows here again
+      if (panel === 'swarmview') return switchUi('swarm');
       const home = homeOf(panel);
       if (home === 'swarm') openFunction(panel, 'swarm');
       else placeIn(home, panel, title, config);

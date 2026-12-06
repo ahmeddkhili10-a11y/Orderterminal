@@ -104,6 +104,9 @@ export function gridRects(b, n) {
   return out;
 }
 
+
+/** pop-outs that only ever have one window (the crypto swarm's own window) */
+export const ONE_WINDOW = new Set(['swarmview']);
 export class Screens {
   /**
    * @param o {{ screen, BrowserWindow, file: string, mainWindow: () => any, newWindow: (query: Record<string,string>, bounds) => any, log?: (level, msg) => void }}
@@ -145,6 +148,16 @@ export class Screens {
 
   /** pop a panel out into its own window, on a chosen screen (or beside the terminal) */
   popout(panel, title, config = {}, displayId = null, key = randomUUID(), bounds = null) {
+    // one window per kind for the swarm view: asked again, the one already open comes forward
+    if (ONE_WINDOW.has(panel)) {
+      const open = [...this.popouts.values()].find((p) => p.panel === panel && !p.win.isDestroyed());
+      if (open) {
+        if (open.win.isMinimized()) open.win.restore();
+        open.win.show();
+        open.win.focus();
+        return open.win.id;
+      }
+    }
     const ds = this.o.screen.getAllDisplays();
     const main = this.o.mainWindow();
     const d = (displayId && ds.find((x) => x.id === displayId)) || (main && !main.isDestroyed() ? displayOf(ds, main.getBounds()) : this.o.screen.getPrimaryDisplay());

@@ -176,6 +176,8 @@ export class LabService {
     this.costsFn = o.costs ?? null;
     /** a coin's 10-second order-flow candles since a time, packed seven numbers each (the database worker): (coin, from) => Promise<Float64Array> */
     this.flowFn = o.flowBars ?? null;
+    /** which coins the 10-second order flow is being recorded for now: { recorder, swarm } */
+    this.flowRecFn = o.flowRecording ?? null;
     /** told when the edge finder's engine dies (it restarts by itself) */
     this.onTrouble = o.onTrouble ?? (() => {});
     mkdirSync(join(this.dir, 'cache'), { recursive: true });
@@ -424,6 +426,14 @@ export class LabService {
       // a refresh missed but the candles are still recent (under three candles old): retried on the usual clock
       late: r.late ?? [],
       building: r.building ?? [],
+      recording: (() => {
+        try {
+          const f = this.flowRecFn?.();
+          return f ? [...new Set([...(f.swarm ?? []), ...(f.recorder ?? [])])] : [];
+        } catch {
+          return [];
+        }
+      })(),
       lateError: r.late?.length ? r.error : '',
       error: ok ? '' : r.error,
       // the exchange asked us to slow down: the next try waits longer

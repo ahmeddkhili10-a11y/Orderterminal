@@ -6925,3 +6925,17 @@ tr.bb2-together td { border-top: 1px solid var(--border); background: color-mix(
 .farm-army-go { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0 4px; }
 .farm-army-recruits { margin: 8px 0 4px; display: grid; gap: 4px; }
 .farm-army-recruits .lab-line { cursor: pointer; }
+
+.swarm-window .popout-body {
+  display: flex;
+  flex-direction: column;
+}
+.swarm-window .swarm-window-note {
+  text-transform: none;
+  letter-spacing: 0;
+}
+@media (max-width: 900px) {
+  .swarm-window .swarm-window-note {
+    display: none;
+  }
+}

@@ -143,6 +143,30 @@ export async function tgSendLong(token: string, chatId: string, html: string, fe
   for (const part of splitHtml(html)) await tgSend(token, chatId, part, fetchImpl);
 }
 
+/** A file (a log, a report) with an HTML caption (captions are limited to 1024 characters). */
+export async function tgSendDocument(token: string, chatId: string, bytes: Uint8Array, name: string, captionHtml: string, fetchImpl: FetchLike = fetch) {
+  checkToken(token);
+  if (!chatId) throw new Error('No chat id yet — use “Detect chat” first');
+  const post = async (html: boolean) => {
+    const form = new FormData();
+    form.append('chat_id', chatId);
+    const plain = tgPlain(captionHtml);
+    form.append('caption', html ? captionHtml : plain.length > 1024 ? `${plain.slice(0, 1020)}…` : plain);
+    if (html) form.append('parse_mode', 'HTML');
+    form.append('document', new Blob([bytes as BlobPart], { type: 'text/plain' }), name);
+    const res = await fetchImpl(`https://api.telegram.org/bot${token}/sendDocument`, { method: 'POST', body: form });
+    const j = await res.json();
+    if (!j.ok) throw new Error(j.description ?? 'Telegram sendDocument failed');
+  };
+  const html = captionHtml.length <= 1024 && !tgHtmlProblem(captionHtml);
+  try {
+    await post(html);
+  } catch (e) {
+    if (!html || !isParseError(e)) throw e;
+    await post(false);
+  }
+}
+
 /** PNG with an HTML caption (captions are limited to 1024 characters). */
 export async function tgSendPhoto(token: string, chatId: string, png: Uint8Array, captionHtml: string, fetchImpl: FetchLike = fetch, keyboard?: TgButton[][]) {
   checkToken(token);
@@ -189,6 +213,9 @@ export const HELP_TEXT = [
   '/price — the main instrument’s price',
   '/status — price, funding, open interest and feeds',
   '/wallet — the swarm wallet address',
+  '',
+  '<b>🛠 When something is wrong</b>',
+  '/log — Novus Ordo’s log as a file, with what it shows on top (hold-ups, feeds that did not answer) — keys and tokens blanked out',
   '',
   '<i>/help — this list</i>',
 ].join('\n');
@@ -257,6 +284,8 @@ export interface TgReply {
   html: string;
   keyboard?: TgButton[][];
   photo?: Uint8Array;
+  /** a file sent with the text as its caption (the log) */
+  document?: { bytes: Uint8Array; name: string };
 }
 
 /**
@@ -322,7 +351,8 @@ export class TelegramCommands {
       const own: TgReply[] | null = this.handlers.command ? await this.handlers.command(cmd).catch((e) => [{ html: `⚠️ ${escapeHtml(String((e as Error)?.message ?? e))}` }]) : null;
       if (own) {
         for (const r of own) {
-          if (r.photo) await tgSendPhoto(this.token, this.chatId, r.photo, r.html, this.fetchImpl, r.keyboard);
+          if (r.document) await tgSendDocument(this.token, this.chatId, r.document.bytes, r.document.name, r.html, this.fetchImpl);
+          else if (r.photo) await tgSendPhoto(this.token, this.chatId, r.photo, r.html, this.fetchImpl, r.keyboard);
           else if (r.keyboard?.length) await tgSendKeyboard(this.token, this.chatId, r.html, r.keyboard, this.fetchImpl);
           else await tgSend(this.token, this.chatId, r.html, this.fetchImpl);
           replies.push(r.html);

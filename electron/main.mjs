@@ -7,6 +7,7 @@ import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BotManager } from './amt/bots.mjs';
 import { CryptoSwarm } from './cswarm/cswarm.mjs';
+import { FlowRecorder } from './cswarm/flowRecorder.mjs';
 import { LabService } from './lab/lab.mjs';
 import { CELLS, displayOf, Screens } from './windows.mjs';
 import { Db, isLocked, openWithRetry } from './db.mjs';
@@ -49,6 +50,28 @@ import { LIMIT_DEFAULTS, MemeTrader, MIN_SWEEP, rpcWithFallback } from './memetr
 import { exportSecret, newKeypair, parseSecret } from './solana-tx.mjs';
 import { Worker } from 'node:worker_threads';
 import { initLog, log, logFile } from './log.mjs';
+import { logReply } from './care/logShare.mjs';
+import { freemem, totalmem } from 'node:os';
+
+/**
+ * What the computer and the app were doing, for a hold-up's log line: free memory (little left
+ * means Windows is swapping to disk, which stalls everything), and each of the app's processes —
+ * its share of the processor and its memory — so the log says which one was busy.
+ */
+function loadLine() {
+  try {
+    const procs = app
+      .getAppMetrics()
+      .map((m) => ({ type: m.type === 'Tab' ? 'window' : m.type === 'Browser' ? 'main' : m.type === 'GPU' ? 'gpu' : m.type.toLowerCase(), cpu: m.cpu?.percentCPUUsage ?? 0, mb: (m.memory?.workingSetSize ?? 0) / 1024 }))
+      .sort((a, b) => b.cpu - a.cpu)
+      .slice(0, 4)
+      .map((p) => `${p.type} ${Math.round(p.cpu)}% ${Math.round(p.mb)} MB`);
+    const heap = process.memoryUsage();
+    return `· free memory ${Math.round(freemem() / 1e6)} of ${Math.round(totalmem() / 1e6)} MB · main heap ${Math.round(heap.heapUsed / 1e6)} MB · busiest: ${procs.join(', ')}`;
+  } catch {
+    return '';
+  }
+}
 import { initialWindow, loadWindowState, MIN_H, MIN_W, saveWindowState } from './windowState.mjs';
 
 // bundled to dist-electron/main.mjs; app root is one level up
@@ -259,6 +282,8 @@ let ccxtSvc;
 let bots;
 let cswarm;
 let lab;
+/** the 10-second order flow for the edge finder's coins the swarm is not streaming (cswarm/flowRecorder.mjs) */
+let flowRec = null;
 let screens = null;
 let services = null;
 /** every finished trade, kept for good (care/journal.mjs) */
@@ -411,7 +436,7 @@ function createWindow() {
     }
   });
   wc.on('unresponsive', () => {
-    log('warn', 'window unresponsive');
+    log('warn', `window unresponsive ${loadLine()}`);
     screenState = 'frozen';
     screens?.safety(30_000);
   });
@@ -422,7 +447,10 @@ function createWindow() {
   wc.on('did-finish-load', () => (screenState = 'ok'));
   wc.on('console-message', (e) => {
     const level = e.level ?? e.params?.level;
-    if (level === 'error' || level === 3) log('error', `renderer: ${e.message ?? e.params?.message} (${e.sourceId ?? ''}:${e.lineNumber ?? ''})`);
+    const text = String(e.message ?? e.params?.message ?? '');
+    if (level === 'error' || level === 3) log('error', `renderer: ${text} (${e.sourceId ?? ''}:${e.lineNumber ?? ''})`);
+    // the window's own hold-ups (it watches itself: main.tsx)
+    else if (text.startsWith('[novus-stall]')) log('warn', `the window was busy for ${text.slice(14)} ${loadLine()}`);
   });
   if (process.env.VITE_DEV_SERVER_URL) void win.loadURL(process.env.VITE_DEV_SERVER_URL);
   else void win.loadFile(join(root, 'dist', 'index.html')).catch((e) => log('error', 'loadFile failed', e));
@@ -1440,7 +1468,7 @@ Trades are signed here without asking you each time. Most meme coins go to zero 
     commandsFor = sig;
     commands = new TelegramCommands(s.fields.token, chat, () => ({ ...tgStatus, wallet: walletReply() }), fetch, (e) => console.warn('telegram', e?.message ?? e), {
       answerBasics: () => basicsOn,
-      command: async (cmd) => (cmd === '/journal' || cmd === '/pnl' || cmd === '/trades' ? [await journalReply()] : cmd === '/teams' ? approvals.pool() : cmd === '/army' ? approvals.armyPool() : cmd === '/stars' ? approvals.starPool() : remote.command(cmd)),
+      command: async (cmd) => (cmd === '/log' || cmd === '/logs' ? [logReply(logFile())] : cmd === '/journal' || cmd === '/pnl' || cmd === '/trades' ? [await journalReply()] : cmd === '/teams' ? approvals.pool() : cmd === '/army' ? approvals.armyPool() : cmd === '/stars' ? approvals.starPool() : remote.command(cmd)),
       callback: async (data) => (String(data).startsWith('jn:') ? { ...(await journalReply(data)), edit: true } : String(data).startsWith('rc:') ? remote.tap(data) : String(data).startsWith('pb:') ? probation.tap(data) : String(data).startsWith('rt:') ? retuner.tap(data) : approvals.tap(data)),
     });
     void commands.run();
@@ -1937,6 +1965,8 @@ app.whenReady().then(async () => {
         costs: (assumed) => costsForTests(measureCosts(journal.list({ mode: 'live' }), { assumedFeeBps: assumed.feeBps }), assumed),
         // the 10-second order-flow candles, read (saved ones and the charts' recorded trades) on the database worker
         flowBars: (coin, from) => dbTask({ type: 'flow', coin, from }).then((m) => m?.packed ?? null),
+        // and which coins the recorder is building it for right now (the swarm builds its own)
+        flowRecording: () => ({ recorder: flowRec?.recording ?? [], swarm: cswarm?.running ? [...cswarm.coins.keys()] : [] }),
         emit: (ch, payload) => {
           for (const w of BrowserWindow.getAllWindows()) if (!w.webContents.isDestroyed()) w.webContents.send(ch, payload);
         },
@@ -1981,6 +2011,21 @@ app.whenReady().then(async () => {
       }
       // the edge finder carries on by itself a while after the terminal opens (unless it was stopped)
       if (process.env.NOVUS_NO_FARM !== '1') lab.farmAuto(90_000);
+      // the 10-second order flow is recorded for the edge finder's coins whether or not the swarm runs
+      // (the swarm records its own coins while it streams them); started once the app has settled
+      if (process.env.NOVUS_NO_FLOWREC !== '1') {
+        flowRec = new FlowRecorder({
+          ccxt: ccxtSvc,
+          save: (coin, bars) => db.recordFlowBars(coin, bars),
+          coins: () => (lab.farmCfg?.styles?.includes('flow10') ? lab.farmCfg.coins : []),
+          covered: () => (cswarm.running ? [...cswarm.coins.keys()] : []),
+          log,
+        });
+        setTimeout(() => {
+          flowRec.sync();
+          setInterval(() => flowRec.sync(), 60_000);
+        }, 120_000);
+      }
       log('info', 'exchange services ready');
     })
     .catch((e) => {
@@ -2002,7 +2047,7 @@ app.whenReady().then(async () => {
   setInterval(() => {
     const now = Date.now();
     const late = now - beat - 1000;
-    if (late > 750) log('warn', `the main process was busy for ${late} ms`);
+    if (late > 300) log('warn', `the main process was busy for ${late} ms ${late > 750 ? loadLine() : ''}`.trim());
     beat = now;
   }, 1000);
   // a database from an older version: count its recorded trades in small slices
