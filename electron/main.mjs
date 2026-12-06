@@ -1935,6 +1935,8 @@ app.whenReady().then(async () => {
         onTrouble: (why) => care?.error('farm-died', `The edge finder's engine stopped (${String(why).slice(0, 140)}). It restarts by itself from what it last saved.`),
         // tests charge what your live trades really cost, once there are enough of them (never less than assumed)
         costs: (assumed) => costsForTests(measureCosts(journal.list({ mode: 'live' }), { assumedFeeBps: assumed.feeBps }), assumed),
+        // the 10-second order-flow candles, read (saved ones and the charts' recorded trades) on the database worker
+        flowBars: (coin, from) => dbTask({ type: 'flow', coin, from }).then((m) => m?.packed ?? null),
         emit: (ch, payload) => {
           for (const w of BrowserWindow.getAllWindows()) if (!w.webContents.isDestroyed()) w.webContents.send(ch, payload);
         },
@@ -1946,6 +1948,9 @@ app.whenReady().then(async () => {
         // the scalping army's recruits, paper-traded live on every coin; their records go back to the edge finder
         labShadow: () => lab.armyShadow(),
         onShadow: (records) => lab.farmShadow(records),
+        // the 10-second order-flow candles built from the trades it streams, saved for the edge finder
+        onFlow: (coin, bars) => db.recordFlowBars(coin, bars),
+        flowHistory: (coin, from) => db.flowBars(coin, from),
         emit: (ch, payload) => {
           for (const w of BrowserWindow.getAllWindows()) if (!w.webContents.isDestroyed()) w.webContents.send(`cswarm:${ch}`, payload);
           // a failed exit or entry is told at once, even with the window closed
@@ -1984,7 +1989,11 @@ app.whenReady().then(async () => {
     });
   // housekeeping once the app is up
   // old trades go in small chunks on the database worker, well after start-up, never in one long freeze
-  const prune = () => void pruneOld(retentionDays()).catch((e) => log('warn', 'prune failed', e));
+  const prune = () => {
+    void pruneOld(retentionDays()).catch((e) => log('warn', 'prune failed', e));
+    // the order-flow candles are kept a month
+    void dbTask({ type: 'flowPrune', olderThan: Date.now() - 30 * 86_400_000 }).catch((e) => log('warn', 'order-flow prune failed', e));
+  };
   setTimeout(prune, 90_000);
   // and the write-ahead log is folded back into the database regularly, so it never grows large
   setInterval(() => void dbTask({ type: 'checkpoint' }).catch(() => undefined), 10 * 60_000);

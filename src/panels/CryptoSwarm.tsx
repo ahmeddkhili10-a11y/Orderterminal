@@ -153,7 +153,7 @@ function agentStatus(st: CSwarmState, id: string): string {
   if (id === 'trend') return st.cfg.agents.trend ? c.map((x) => `${x.coin} ${x.daily ? (x.daily.dir > 0 ? `↑${x.daily.up}/3` : `↓${3 - x.daily.up}/3`) : '…'}`).join(' ') : 'off';
   if (id === 'crowd') return c.map((x) => `${x.coin} ${x.funding !== null ? `${(x.funding * 24 * 365 * 100).toFixed(0)}%` : '…'}`).join(' ');
   if (id === 'forest') return st.forest.trained ? `learned ${st.forest.trained.n}` : 'prior';
-  if (id === 'risk') return st.book.pausedUntil > Date.now() ? 'pausing' : `${st.open.length}/${st.cfg.risk.maxOpen} open`;
+  if (id === 'risk') return st.book.pausedUntil > Date.now() ? 'pausing' : `${st.open.length}/${st.cfg.risk.maxOpen} open${st.lean && st.open.length ? ` · ${st.lean.long}L ${st.lean.short}S (≤${st.lean.cap} a side)` : ''}`;
   if (id === 'guardian') return c.some((x) => x.feed === 'error') ? 'feed problem' : 'watching';
   return 'listening';
 }
@@ -293,6 +293,7 @@ function Rules({ st, busy, run }: { st: CSwarmState; busy: string; run: (w: stri
       {row('Leverage, all positions', <NumberInput value={r.maxLeverage} onChange={(maxLeverage) => save({ risk: { maxLeverage } })} min={1} step={0.5} suffix="×" />, 'positions together at most this × the account (isolated margin, within each coin’s cap)')}
       {row('Leverage, one coin', <NumberInput value={r.perCoinLeverage} onChange={(perCoinLeverage) => save({ risk: { perCoinLeverage } })} min={1} step={0.5} suffix="×" />, 'the size comes from the stop; this only caps it')}
       {row('Positions at once', <NumberInput value={r.maxOpen} onChange={(maxOpen) => save({ risk: { maxOpen: Math.max(1, Math.round(maxOpen)) } })} min={1} step={1} />, 'crypto moves together: few positions at once')}
+      {row('Most on one side', <NumberInput value={r.maxLean ?? 0} onChange={(maxLean) => save({ risk: { maxLean: Math.max(0, Math.round(maxLean)) } })} min={0} step={1} />, `positions on the same side across coins that move together (correlation ${r.leanCorr ?? 0.6}+) — five longs on BTC, ETH and SOL are one bet on crypto going up. 0 = half the positions at once, at least two (now ${(r.maxLean ?? 0) > 0 ? r.maxLean : Math.max(2, Math.ceil(r.maxOpen / 2))})`)}
       {row('Daily loss limit', <NumberInput value={r.dailyLossPct} onChange={(dailyLossPct) => save({ risk: { dailyLossPct } })} min={1} step={1} suffix="%" />, 'no new trades for the rest of the day')}
       {row('Pause after', <NumberInput value={r.lossStreak} onChange={(lossStreak) => save({ risk: { lossStreak: Math.max(0, Math.round(lossStreak)) } })} min={0} step={1} suffix="losses" />, `in a row, for ${r.pauseMin} minutes (0 = off)`)}
       {row('Account floor', <NumberInput value={Math.round(r.floorShare * 100)} onChange={(v) => save({ risk: { floorShare: v / 100 } })} min={10} step={5} suffix="% of start" />, `stops trading under it; once the account reaches ${r.lockAt}× its start, the floor rises to ${Math.round(r.lockShare * 100)}% of its high — profits are locked in`)}

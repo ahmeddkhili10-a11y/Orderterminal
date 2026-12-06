@@ -46,6 +46,7 @@
 // passes or fails, never a score it is bred for. Every bot tried is counted,
 // and the "chance it is real" of each survivor allows for all of them.
 import { regimeBook, type RegimeBook, type RegimeKey } from "./regime";
+import { armyReplay, leanCap, tapeOf, tradesOf, type ArmyReplay, type Tape } from "./armyTape";
 import {
   buildSpec,
   checkFlow,
@@ -125,7 +126,7 @@ export const VAULT = 0.15;
 
 /** the paces a top five is kept for, and the bot builder's styles in each */
 export const PACES: { id: string; name: string; styles: StyleId[] }[] = [
-  { id: "scalp", name: "Scalping", styles: ["scalp1", "scalp5", "scalp15", "scalp"] },
+  { id: "scalp", name: "Scalping", styles: ["flow10", "scalp1", "scalp5", "scalp15", "scalp"] },
   { id: "intraday", name: "Intraday", styles: ["intraday15", "intraday"] },
   { id: "swing", name: "Swing", styles: ["swing", "week"] },
   { id: "position", name: "Position", styles: ["position", "hold"] },
@@ -135,7 +136,7 @@ export const paceIdOf = (style: StyleId): string =>
 export const FARM_DEFAULTS: FarmCfg = {
   hl: true,
   coins: ["BTC", "ETH", "SOL", "BNB", "XRP", "DOGE"],
-  styles: ["scalp1", "scalp5", "scalp", "intraday", "swing", "position"],
+  styles: ["flow10", "scalp1", "scalp5", "scalp", "intraday", "swing", "position"],
   sides: "both",
   pace: "gentle",
   maxDD: 0.2,
@@ -259,6 +260,8 @@ export interface Forward {
   days: number;
   /** its return each day of the fresh data (teams are read from these and the unseen stretch together) */
   daily?: { d0: number; r: number[] };
+  /** scalpers: its trades on the fresh data (the army is tested trade by trade, armyTape.ts) */
+  tape?: Tape;
 }
 
 export interface Survivor {
@@ -321,6 +324,8 @@ export interface Survivor {
   regimes?: RegimeBook;
   /** its live paper record in the crypto swarm (scalping recruits, on every coin the swarm trades): a second route to proven */
   shadow?: ShadowRecord;
+  /** scalpers: its trades on the unseen data (the army is tested trade by trade, armyTape.ts) */
+  tape?: Tape;
   /** the equity curve over the whole history, thinned (for the panel) */
   curve: number[];
   split: number;
@@ -411,6 +416,8 @@ export interface FarmState {
     /** a refresh missed, but the candles are still recent (under three candles old) */
     late?: string[];
     lateError?: string;
+    /** the 10-second order flow still being built by the swarm (not enough yet to breed on): not a fault */
+    building?: string[];
     /** the exchange asked for fewer requests: the next try waits longer */
     limited?: boolean;
     /** tested on Hyperliquid's own recent prices: for which markets, and why not for the others */
@@ -509,6 +516,12 @@ export interface Army {
   coins: string[];
   /** the best member alone */
   solo: { name: string; sharpe: number; maxDD: number };
+  /**
+   * tested trade by trade (armyTape.ts): every member's trades replayed in time order under the
+   * swarm's rules — the trades it took, those lost to a coin already held, to the slots or to the
+   * lean, and the most open at once. null: tested day by day (a member's trades not kept yet)
+   */
+  replay?: { taken: number; lost: { coin: number; slots: number; lean: number }; peak: number } | null;
 }
 
 /** a strategy's result on one coin, on the unseen data */
@@ -955,6 +968,8 @@ export class Farm {
         (sig.intraday && st.tfH >= 24) ||
         (sig.maxTfH !== undefined && st.tfH > sig.maxTfH + 1e-9) ||
         (sig.needsFunding && !this.funding) ||
+        // the 10-second tape runs only the rules that read who was aggressive, and they run only on it
+        !!sig.needsFlow !== (st.timeframe === "10s") ||
         (s.needsBtc && !btcPair)
       )
         return false;
@@ -1796,6 +1811,7 @@ export class Farm {
       stops: stopQuantiles(run.trades) ?? null,
       perCoin: perCoinOf(run.per),
       regimes: regimeBook(run.per),
+      tape: paceIdOf(f.style) === "scalp" ? tapeOf(run.per, x.tfH * 3_600_000) : undefined,
       summary: built.summary,
       curve,
       split: Math.min(
@@ -1803,7 +1819,7 @@ export class Farm {
       ),
     };
     // 8 — the vault: the most recent candles, which nothing above has touched
-    const fw = this.forwardOf(x.spec, x.tfH, x.coins, s.seenTo);
+    const fw = this.forwardOf(x.spec, x.tfH, x.coins, s.seenTo, paceIdOf(f.style) === "scalp");
     if (fw && fw.bars > 0) {
       s.forward = fw;
       s.vault = { bars: fw.bars, trades: fw.trades, ret: fw.ret, days: fw.days };
@@ -1829,6 +1845,7 @@ export class Farm {
     tfH: number,
     coins: string[],
     after: number,
+    keepTape = false,
   ): Forward | null {
     const tf =
       tfH === 24 ? "1d" : tfH < 1 ? `${Math.round(tfH * 60)}m` : `${tfH}h`;
@@ -1873,6 +1890,7 @@ export class Farm {
         ? (times[times.length - 1] - times[0]) / 86_400_000
         : 0,
       daily: dailyOf(rets, times),
+      tape: keepTape ? tapeOf(per, tfH * 3_600_000) : undefined,
     };
   }
 
@@ -2007,7 +2025,7 @@ export class Farm {
   private forwardOne(s: Survivor) {
     const x = this.ctxFor(s.flow);
     if (!x) return;
-    const fw = this.forwardOf(x.spec, s.tfH, s.coins, s.seenTo);
+    const fw = this.forwardOf(x.spec, s.tfH, s.coins, s.seenTo, paceIdOf(s.style) === "scalp");
     s.forward = fw && fw.bars > 0 ? fw : s.forward;
     this.restage(s);
     s.score = scoreOf(s);
@@ -2547,16 +2565,36 @@ export class Farm {
         }
       return { w, port, each, sharpe: sd > 0 ? (mean(port) / sd) * Math.sqrt(365) : 0, corr: ck ? cs / ck : 0, worst };
     };
+    // trade by trade (armyTape.ts) once every candidate has its trades kept; day by day until then
+    const tapes = new Map(cands.map((x) => [x.id, tradesOf(x.tape, x.forward?.tape)]));
+    const byTrade = cands.length > 0 && cands.every((x) => tapes.get(x.id)!.length > 0);
+    const replayOf = (ms: Survivor[], w: number[]): ArmyReplay | null => {
+      if (!byTrade) return null;
+      const own = assignCoins(ms);
+      const slots = Math.min(MAX, ms.length);
+      return armyReplay(
+        ms.map((m, i) => ({ id: m.id, trades: tapes.get(m.id)!, coins: own[m.id], weight: w[i] })),
+        { slots, lean: leanCap(slots) },
+      );
+    };
     let chosen: Survivor[] = [];
     let best: NonNullable<ReturnType<typeof read>> | null = null;
+    let bestRp: ArmyReplay | null = null;
+    let bestScore = 0;
     for (const c of cands) {
       if (chosen.length >= MAX) break;
       const next = [...chosen, c];
       const r = read(next);
       if (!r) continue;
-      if (chosen.length && (r.worst >= 0.6 || r.sharpe < (best?.sharpe ?? 0) * 0.95)) continue;
+      const rp = replayOf(next, r.w);
+      if (byTrade && !rp) continue;
+      // the army must be at least as strong with it: trade by trade, the trades it loses to the rules counted
+      const score = rp ? rp.sharpe : r.sharpe;
+      if (chosen.length && (r.worst >= 0.6 || score < bestScore * 0.95)) continue;
       chosen = next;
       best = r;
+      bestRp = rp;
+      bestScore = score;
     }
     if (!chosen.length || !best) {
       this.armyIds = [];
@@ -2574,7 +2612,7 @@ export class Farm {
     });
     const army: Army = {
       key: chosen.map((m) => m.id).join("+"),
-      ready: chosen.length >= 3 && best.sharpe >= 1.5 && chosen.every((m) => this.fitsAccount(m)),
+      ready: chosen.length >= 3 && (bestRp ? bestRp.sharpe : best.sharpe) >= 1.5 && chosen.every((m) => this.fitsAccount(m)),
       members: chosen.map((m, i) => ({
         id: m.id,
         name: m.name,
@@ -2596,13 +2634,15 @@ export class Farm {
         // its own coins in the army: its best, kept apart from the other members' where possible
         assigned: assigned[m.id],
       })),
-      sharpe: best.sharpe,
-      maxDD: ddOf(best.port),
-      ret: mean(best.port) * 365,
+      sharpe: bestRp ? bestRp.sharpe : best.sharpe,
+      maxDD: bestRp ? bestRp.maxDD : ddOf(best.port),
+      ret: bestRp ? bestRp.ret : mean(best.port) * 365,
       corr: best.corr,
-      days: best.port.length,
-      winRate: counted ? won / counted : null,
-      perDay: perDays.some((v) => v !== null) ? perDays.reduce<number>((p, v) => p + (v ?? 0), 0) : trades ? trades / Math.max(1, best.port.length) : null,
+      days: bestRp ? bestRp.days : best.port.length,
+      winRate: bestRp ? bestRp.winRate : counted ? won / counted : null,
+      perDay: bestRp ? bestRp.perDay : perDays.some((v) => v !== null) ? perDays.reduce<number>((p, v) => p + (v ?? 0), 0) : trades ? trades / Math.max(1, best.port.length) : null,
+      // how it was tested: trade by trade under the swarm's rules (and the trades those rules cost it), or day by day
+      replay: bestRp ? { taken: bestRp.taken, lost: bestRp.lost, peak: bestRp.peak } : null,
       coins: [...new Set(chosen.flatMap((m) => assigned[m.id]))],
       solo: { name: chosen[top].name, sharpe: best.each[top].sharpe, maxDD: best.each[top].maxDD },
     };
@@ -2653,7 +2693,8 @@ export class Farm {
     const t0 = Date.now();
     let n = 0;
     for (const s of this.survivors) {
-      if ((s.perCoin && s.regimes) || this.enriched.has(s.id)) continue;
+      const wantTape = paceIdOf(s.style) === "scalp" && !s.tape;
+      if ((s.perCoin && s.regimes && !wantTape) || this.enriched.has(s.id)) continue;
       if (n > 0 && Date.now() - t0 >= ms) break;
       this.enriched.add(s.id);
       const x = this.ctxFor(s.flow);
@@ -2661,6 +2702,11 @@ export class Farm {
       const run = runAll(x.ctxs, x.spec, "oos", this.costs);
       s.perCoin = perCoinOf(run.per);
       s.regimes = regimeBook(run.per);
+      if (wantTape) {
+        s.tape = tapeOf(run.per, s.tfH * 3_600_000);
+        // its fresh-data trades too, with the next fresh candles (or now, if they are here)
+        if (s.forward && !s.forward.tape) this.forwardOne(s);
+      }
       n++;
     }
     if (n) this.armyAt = 0;
@@ -3145,7 +3191,8 @@ const lite = (s: Survivor, fit: AccountFit | null): Survivor => ({
   ...s,
   card: deployCard(s, fit),
   daily: undefined,
-  forward: s.forward ? { ...s.forward, daily: undefined } : null,
+  tape: undefined,
+  forward: s.forward ? { ...s.forward, daily: undefined, tape: undefined } : null,
 });
 
 /** what deploying a strategy means, in plain numbers */

@@ -9,10 +9,13 @@ import { setCacheCap } from "../../src/lab/library.ts";
 setCacheCap(320e6);
 
 /** candles as they arrive: packed (six numbers a candle, see packMarkets in lab.mjs) or as objects */
-const unpack = (p) => {
-  const bars = new Array(p.length / 6);
-  for (let i = 0, k = 0; i < bars.length; i++, k += 6)
+export const unpack = (p, w = 6) => {
+  const bars = new Array(p.length / w);
+  for (let i = 0, k = 0; i < bars.length; i++, k += w) {
     bars[i] = { time: p[k], open: p[k + 1], high: p[k + 2], low: p[k + 3], close: p[k + 4], volume: p[k + 5] };
+    // 10-second order-flow candles carry their aggressive buy volume
+    if (w >= 7) bars[i].buyVol = p[k + 6];
+  }
   return bars;
 };
 const toMarkets = (byTf) =>
@@ -22,7 +25,7 @@ const toMarkets = (byTf) =>
       ms.map((m) => ({
         coin: m.coin,
         tfH: m.tfH,
-        bars: m.packed ? unpack(m.packed) : m.bars,
+        bars: m.packed ? unpack(m.packed, m.w ?? 6) : m.bars,
         funding: m.funding ? Float64Array.from(m.funding) : null,
       })),
     ]),

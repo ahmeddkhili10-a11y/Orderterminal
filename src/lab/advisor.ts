@@ -59,7 +59,7 @@ export function variantsOf(flow0: Flow, diag?: Diag | null): Variant[] {
   // how several strategies are joined
   if (f.strategies.length > 1) for (const c of ['all', 'majority', 'any'] as const) if (c !== f.combine) add(`join:${c}`, 'join', c === 'all' ? 'All strategies must agree' : c === 'majority' ? 'A majority of the strategies' : 'Any one strategy', c === 'all' ? 'Fewer, better-confirmed trades.' : 'More trades from the same strategies.', { combine: c });
   // the pace, without changing the candles (so the same history serves)
-  for (const s of STYLES) if (s.id !== f.style && s.tfH === style.tfH) add(`style:${s.id}`, 'pace', `Trade it as “${s.name.split(' — ')[0].toLowerCase()}” (${s.timeframe} candles, up to ${s.holdH >= 48 ? `${Math.round(s.holdH / 24)} days` : `${s.holdH} hours`})`, 'The same idea at a different pace: longer look-backs and holds, or shorter.', { style: s.id });
+  for (const s of STYLES) if (s.id !== f.style && !s.farmOnly && s.tfH === style.tfH) add(`style:${s.id}`, 'pace', `Trade it as “${s.name.split(' — ')[0].toLowerCase()}” (${s.timeframe} candles, up to ${s.holdH >= 48 ? `${Math.round(s.holdH / 24)} days` : `${s.holdH} hours`})`, 'The same idea at a different pace: longer look-backs and holds, or shorter.', { style: s.id });
   // each strategy's own settings: the next value up and down its published grid
   for (const id of f.strategies) {
     const opt = STRATEGIES.find((s) => s.id === id);

@@ -922,6 +922,11 @@ function Status({ farm, now }: { farm: FarmView; now: number }) {
                   {` · ${d.late.length} market${d.late.length === 1 ? "" : "s"} missed a refresh (${d.late.slice(0, 2).join(", ")}${d.late.length > 2 ? "…" : ""}); their candles are still recent`}
                 </span>
               ) : null}
+              {d?.building?.length ? (
+                <span data-building title="The 10-second order-flow candles are built from the trades the swarm streams while it runs (and those the charts recorded) — no exchange sells them. Breeding on them starts once a coin has a full day.">
+                  {` · order flow building (${d.building.slice(0, 3).join(", ")}${d.building.length > 3 ? "…" : ""} of 24 h)`}
+                </span>
+              ) : null}
               {d?.hl && (
                 <span data-hl={d.hl.off.length ? "partial" : "on"} title={d.hl.off.length ? `Not on Hyperliquid's prices: ${d.hl.off.join(", ")}${d.hl.error ? ` — ${d.hl.error}` : ""}` : "The recent stretch — the vault and fresh data — is Hyperliquid's own prices and funding"}>
                   {" · "}
@@ -1055,7 +1060,7 @@ function Blocks({ farm, explain }: { farm: FarmView; explain: boolean }) {
 /** the team pool: up to five teams to choose from */
 /** the coins a scalping army trades on by default (the most liquid on Hyperliquid and Binance) */
 const ARMY_COINS = ["BTC", "ETH", "SOL", "BNB", "XRP", "DOGE", "AVAX", "LINK"];
-const SCALP_STYLES: StyleId[] = ["scalp1", "scalp5", "scalp15", "scalp"];
+const SCALP_STYLES: StyleId[] = ["flow10", "scalp1", "scalp5", "scalp15", "scalp"];
 const tfOf = (tfH: number) => (tfH <= 1 / 60 + 1e-9 ? "1m" : tfH <= 1 / 12 + 1e-9 ? "5m" : tfH <= 0.25 + 1e-9 ? "15m" : tfH <= 1 ? "1h" : `${tfH}h`);
 
 /**
@@ -1134,6 +1139,11 @@ function ArmyBox({ farm, explain, busy, onSel, onMsg, onFocus }: { farm: FarmVie
               <b className="mono">{num(a.corr)}</b>
               <span className="muted">average correlation · {int(a.days)} days</span>
             </div>
+          </div>
+          <div className="lab-line muted" data-army-tested>
+            {a.replay
+              ? `Tested trade by trade: every member's trades replayed in time order under the swarm's rules — ${int(a.replay.taken)} taken; lost ${int(a.replay.lost.coin)} to a coin already held, ${int(a.replay.lost.slots)} to full slots, ${int(a.replay.lost.lean)} to leaning too far one way (at most ${Math.max(2, Math.ceil(Math.min(8, a.members.length) / 2))} on a side). At most ${a.replay.peak} open at once.`
+              : "Tested day by day for now — each member's trades are being kept, then the army is tested trade by trade."}
           </div>
           <table className="pro-table compact farm-team-table" data-army-members>
             <thead>

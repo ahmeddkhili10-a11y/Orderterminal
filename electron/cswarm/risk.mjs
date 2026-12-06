@@ -24,6 +24,12 @@ export const RISK_DEFAULTS = {
   maxLeverage: 3,
   perCoinLeverage: 3,
   maxOpen: 2,
+  /**
+   * the army's lean: at most this many positions on the same side across coins that move together
+   * (correlation `leanCorr` or more) — 0: half the slots, at least two
+   */
+  maxLean: 0,
+  leanCorr: 0.6,
   /** no new trade for the day once the day is down this % */
   dailyLossPct: 5,
   /** three-quarter size this far under the high, half size at ddCut2 */
@@ -106,6 +112,59 @@ export function riskGate(book, equity, openCount, cfg = RISK_DEFAULTS, now = Dat
   if (book.floor > 0 && equity < book.floor) return `the account ($${equity.toFixed(2)}) is under its floor ($${book.floor.toFixed(2)}) — protecting what is left`;
   if (openCount >= cfg.maxOpen) return `${openCount} positions open — the most at once is ${cfg.maxOpen}`;
   return null;
+}
+
+/** the correlation of two return series over their last common stretch (null under 20 points) */
+export function corrOf(a, b) {
+  const n = Math.min(a.length, b.length);
+  if (n < 20) return null;
+  const x = a.slice(-n);
+  const y = b.slice(-n);
+  const mx = x.reduce((p, q) => p + q, 0) / n;
+  const my = y.reduce((p, q) => p + q, 0) / n;
+  let sxy = 0;
+  let sxx = 0;
+  let syy = 0;
+  for (let i = 0; i < n; i++) {
+    sxy += (x[i] - mx) * (y[i] - my);
+    sxx += (x[i] - mx) ** 2;
+    syy += (y[i] - my) ** 2;
+  }
+  return sxx > 0 && syy > 0 ? sxy / Math.sqrt(sxx * syy) : null;
+}
+
+/** the most positions allowed on one side across coins that move together */
+export const leanCapOf = (cfg = RISK_DEFAULTS) => (cfg.maxLean > 0 ? cfg.maxLean : Math.max(2, Math.ceil((cfg.maxOpen ?? 2) / 2)));
+
+/**
+ * The army's lean: a new position may not push too many positions onto the same side across coins
+ * that move together — five longs on BTC, ETH and SOL are one big bet on crypto going up, whatever
+ * the number of strategies behind them. Each open position on the same side counts by how closely
+ * its coin moves with the new one (a coin with too little history counts in full: assumed to move
+ * with it, the safe side). Returns why it is refused, or null.
+ * @param open [{ coin, side }]  @param cand { coin, side }  @param corr (a, b) => correlation | null
+ */
+export function leanGate(open, cand, corr, cfg = RISK_DEFAULTS) {
+  const cap = leanCapOf(cfg);
+  const thr = cfg.leanCorr ?? 0.6;
+  let lean = 0;
+  const with_ = [];
+  for (const p of open) {
+    if (p.side !== cand.side) continue;
+    const c = p.coin === cand.coin ? 1 : corr(p.coin, cand.coin);
+    const w = c === null || !Number.isFinite(c) ? 1 : c >= thr ? c : 0;
+    if (w > 0) {
+      lean += w;
+      with_.push(p.coin);
+    }
+  }
+  if (lean + 1 > cap + 1e-9) return `the army already leans ${cand.side === 'buy' ? 'long' : 'short'} on ${[...new Set(with_)].join(', ')} — coins that move with ${cand.coin}; at most ${cap} on one side at once`;
+  return null;
+}
+
+/** the army's lean now: positions long and short, and the most on one side */
+export function leanOf(open, cfg = RISK_DEFAULTS) {
+  return { long: open.filter((p) => p.side === 'buy').length, short: open.filter((p) => p.side === 'sell').length, cap: leanCapOf(cfg) };
 }
 
 /** Kelly from the record: the fraction of the account a 1R bet should risk (0 without an edge). */

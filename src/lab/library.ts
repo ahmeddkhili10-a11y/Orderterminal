@@ -196,6 +196,31 @@ export function garchSigma(c: Ctx): Float64Array {
 // ---------- quantitative models (quant.ts), cached per market ----------
 
 const lrets = (c: Ctx) => cached(c, 'lr', () => logRets(close(c)));
+
+/**
+ * Running sums of the trade-built candles: volume, aggressive buying, and cumulative delta (buying
+ * minus selling). null when the candles do not know who was aggressive (any candle not from trades).
+ */
+const flowOf = (c: Ctx) =>
+  cached(c, 'flow', () => {
+    const b = c.m.bars;
+    if (!b.length || b[0].buyVol === undefined || b[b.length - 1].buyVol === undefined) return null;
+    const cv = new Float64Array(b.length);
+    const cb = new Float64Array(b.length);
+    const cd = new Float64Array(b.length);
+    let v = 0;
+    let by = 0;
+    for (let i = 0; i < b.length; i++) {
+      const vol = b[i].volume > 0 ? b[i].volume : 0;
+      const buy = Math.min(vol, Math.max(0, b[i].buyVol ?? 0));
+      v += vol;
+      by += buy;
+      cv[i] = v;
+      cb[i] = by;
+      cd[i] = 2 * by - v;
+    }
+    return { cv, cb, cd };
+  });
 const logp = (c: Ctx) => cached(c, 'logp', () => Float64Array.from(close(c), Math.log));
 
 /** variance of the 1-bar log return over the training bars (the Kalman filter's observation noise) */
@@ -538,6 +563,8 @@ export interface SignalDef {
   intraday?: boolean;
   /** only meaningful on candles this short or shorter, in hours (a quarter-hour's first minute needs 1- or 5-minute candles) */
   maxTfH?: number;
+  /** reads who was aggressive (each candle's buying volume): only the 10-second order-flow candles have it, and only it runs on them */
+  needsFlow?: boolean;
   /** exits that suit the rule (the search varies them) */
   exit: Partial<ExitSpec>;
   compute: (c: Ctx, p: Params) => Int8Array;
@@ -1440,6 +1467,126 @@ export const SIGNALS: SignalDef[] = [
       return out;
     },
     describe: (p) => `long while the last ${p.n} candles' volume is more than ${Math.round(p.th * 100)}% net buying (estimated from each candle's move), short while as much net selling`,
+  },
+  // ---------- order flow on 10-second candles: built from trades, so each candle knows who was aggressive ----------
+  {
+    id: 'absorb',
+    name: 'Absorption: heavy aggression that does not move price',
+    family: 'volume',
+    needsFlow: true,
+    papers: ['cks14', 'ofprac'],
+    rationale: 'Over seconds, aggressive orders move price almost in proportion to their size (Cont, Kukanov & Stoikov). When a burst of aggressive selling — far more volume than usual, most of it hitting the bid — fails to push price down, a large passive buyer is soaking it up. Once the sellers run out, that buyer is still there and price tends to lift. The mirror for buying that cannot lift price. Read straight from the trades (who lifted the offer, who hit the bid), never estimated. Costs at this speed are heavy: the test charges them.',
+    grid: { m: [1, 3, 5], th: [0.3, 0.5], k: [1.5, 2.5] },
+    intraday: true,
+    maxTfH: 1 / 60,
+    exit: { stopAtr: 1.5, targetR: 1.5, maxBars: 36, onFlip: false },
+    compute: (c, p) => {
+      const b = c.m.bars;
+      const out = state(b.length);
+      const f = flowOf(c);
+      if (!f) return out;
+      const n = H(c, p.m / 60);
+      const W = Math.max(n * 4, H(c, 1));
+      const sdr = cached(c, `sdr${W}`, () => rstd(lrets(c), W));
+      let was = 0;
+      for (let i = W + n; i < b.length; i++) {
+        const v = f.cv[i] - f.cv[i - n];
+        const usual = ((f.cv[i - n] - f.cv[i - n - W]) / W) * n;
+        let now = 0;
+        if (v > 0 && usual > 0 && v >= p.k * usual) {
+          const d = (f.cd[i] - f.cd[i - n]) / v;
+          const move = Math.log(b[i].close / b[i - n].close);
+          const room = 0.25 * (sdr[i] || 0) * Math.sqrt(n);
+          // sellers hammered it and price held (or rose): bought into; buyers lifted it and price held: sold into
+          if (d <= -p.th && move >= -room) now = 1;
+          else if (d >= p.th && move <= room) now = -1;
+        }
+        if (now !== 0 && now !== was) out[i] = now;
+        was = now;
+      }
+      return out;
+    },
+    describe: (p) => `when ${p.m} minute${p.m === 1 ? "'s" : "s'"} volume is ${p.k}× the usual and more than ${Math.round(p.th * 100)}% of it aggressive selling, yet price did not fall, buy (the selling was absorbed); sell on the mirror`,
+  },
+  {
+    id: 'fsweep',
+    name: 'Stop sweep: a burst through a high or low that snaps back',
+    family: 'reversion',
+    needsFlow: true,
+    papers: ['osler03', 'ofprac'],
+    rationale: 'Stop orders cluster just beyond recent highs and lows (Osler). When price pokes through, they fire as market orders: a sudden burst of aggressive buying above a high (or selling below a low). If price then closes back inside the range, the burst was only stops being taken — nobody new followed — and price tends to run back the other way. The trades show the burst directly; candles alone cannot.',
+    grid: { m: [5, 15, 30], k: [2, 3] },
+    intraday: true,
+    maxTfH: 1 / 60,
+    exit: { stopAtr: 1.5, targetR: 2, maxBars: 60, onFlip: false },
+    compute: (c, p) => {
+      const b = c.m.bars;
+      const out = state(b.length);
+      const f = flowOf(c);
+      if (!f) return out;
+      const L = H(c, p.m / 60);
+      const W = Math.max(L, H(c, 1));
+      for (let i = W + L + 2; i < b.length; i++) {
+        // the range before the sweep (which is this candle or the one before)
+        for (const j of [i, i - 1]) {
+          let hi = -Infinity;
+          let lo = Infinity;
+          for (let k = j - L; k < j; k++) {
+            if (b[k].high > hi) hi = b[k].high;
+            if (b[k].low < lo) lo = b[k].low;
+          }
+          const usualBuy = (f.cb[j - 1] - f.cb[j - 1 - W]) / W;
+          const usualSell = (f.cv[j - 1] - f.cv[j - 1 - W]) / W - usualBuy;
+          const buy = b[j].buyVol ?? 0;
+          const sell = b[j].volume - buy;
+          if (b[j].high > hi && buy >= p.k * usualBuy && usualBuy > 0 && b[i].close < hi) out[i] = -1;
+          else if (b[j].low < lo && sell >= p.k * usualSell && usualSell > 0 && b[i].close > lo) out[i] = 1;
+          if (out[i]) break;
+        }
+        // one signal per sweep
+        if (out[i] && out[i - 1] === out[i]) out[i] = 0;
+      }
+      return out;
+    },
+    describe: (p) => `when price runs past the last ${p.m} minutes' high on a burst of aggressive buying ${p.k}× the usual and closes back inside, sell (the stops were taken); the mirror below the low`,
+  },
+  {
+    id: 'ddiv',
+    name: 'Delta divergence: a new high the buyers did not make',
+    family: 'reversion',
+    needsFlow: true,
+    papers: ['cks14', 'ofprac'],
+    rationale: 'Cumulative delta is aggressive buying minus aggressive selling, added up. A push to a new high normally comes with a new high in delta — buyers lifting the offer. When price makes the new high but delta does not (it is clearly below its own recent peak), the move was made with less buying than the last one: thin, passive or stop-driven, and liable to fail. Sell it; buy the mirror at a new low that sellers did not make.',
+    grid: { m: [2, 5, 10], th: [0.1, 0.25] },
+    intraday: true,
+    maxTfH: 1 / 60,
+    exit: { stopAtr: 1.5, targetR: 1.5, maxBars: 36, onFlip: false },
+    compute: (c, p) => {
+      const b = c.m.bars;
+      const out = state(b.length);
+      const f = flowOf(c);
+      if (!f) return out;
+      const n = H(c, p.m / 60);
+      for (let i = n + 1; i < b.length; i++) {
+        const v = f.cv[i] - f.cv[i - n];
+        if (!(v > 0)) continue;
+        let hi = -Infinity;
+        let lo = Infinity;
+        let dHi = -Infinity;
+        let dLo = Infinity;
+        for (let k = i - n; k < i; k++) {
+          if (b[k].high > hi) hi = b[k].high;
+          if (b[k].low < lo) lo = b[k].low;
+          if (f.cd[k] > dHi) dHi = f.cd[k];
+          if (f.cd[k] < dLo) dLo = f.cd[k];
+        }
+        if (b[i].high > hi && f.cd[i] < dHi - p.th * v) out[i] = -1;
+        else if (b[i].low < lo && f.cd[i] > dLo + p.th * v) out[i] = 1;
+        if (out[i] && out[i - 1] === out[i]) out[i] = 0;
+      }
+      return out;
+    },
+    describe: (p) => `when price makes a new ${p.m}-minute high but cumulative delta stays ${Math.round(p.th * 100)}% of the window's volume below its own high, sell; buy the mirror at a new low`,
   },
   {
     id: 'qhour',

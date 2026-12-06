@@ -11,6 +11,7 @@ import { ctxOf, type Market } from './library';
 import { runAll, withBench } from './research';
 import { perf } from './stats';
 import { rngOf } from './ml';
+import { tapeOf } from './armyTape';
 
 const HOUR = 3_600_000;
 const gauss = (rnd: () => number) => () => Math.sqrt(-2 * Math.log(Math.max(1e-9, rnd()))) * Math.cos(2 * Math.PI * rnd());
@@ -638,6 +639,30 @@ describe('significance allows for every bot tried', () => {
     expect(small.ready).toBe(false);
     farm.survivors = farm.survivors.filter((x) => x.id === 'i1');
     expect(farm.army(true)).toBeNull();
+  });
+
+  it('the army tested trade by trade: every member’s trades replayed under the swarm’s rules, once each candidate’s trades are kept', () => {
+    const g = gauss(rngOf(5));
+    const H = 3_600_000;
+    const t0 = Date.UTC(2026, 8, 1);
+    const bars = Array.from({ length: 24 * 90 }, (_, i) => ({ time: t0 + i * H }));
+    // a scalper's trades: one every few hours on its coin, mostly small wins
+    const tapeFor = (coin: string, every: number, off: number, mu: number) => tapeOf([{ m: { coin, bars }, bt: { trades: Array.from({ length: Math.floor((bars.length - off - 1) / every) }, (_, i) => ({ side: (i % 2 ? 1 : -1) as 1 | -1, entryI: off + i * every, exitI: off + i * every, ret: mu + 0.004 * g() })) } }], H, 2000);
+    const daily = (mu: number) => ({ d0: 20_400, r: Array.from({ length: 90 }, () => mu + 0.01 * g()) });
+    const farm = new Farm({ coins: ['BTC'], styles: ['scalp5'] }, { seed: 2 });
+    const mk = (id: string, coin: string, every: number, off: number, kinds: string[]) =>
+      fake(id, 3, kinds, { style: 'scalp5', tfH: 1 / 12, coins: [coin], oos: { sharpe: 3, trades: 300, t: 3, maxDD: 0.05, winRate: 0.6 } as Survivor['oos'], daily: daily(0.003), forward: { bars: 60, trades: 30, ret: 0.05, sharpe: 2, maxDD: 0.02, days: 40 }, stage: 'proven', score: 2, tape: tapeFor(coin, every, off, 0.0015) });
+    farm.survivors = [mk('b1', 'BTC', 3, 0, ['tsmom']), mk('b2', 'ETH', 4, 1, ['zrev']), mk('b3', 'SOL', 5, 2, ['ofi'])];
+    const a = farm.army(true)!;
+    expect(a.replay).toBeTruthy();
+    expect(a.replay!.taken).toBeGreaterThan(1000);
+    expect(a.replay!.peak).toBeGreaterThanOrEqual(1);
+    expect(a.members.length).toBe(3);
+    expect(a.sharpe).toBeGreaterThan(1.5);
+    expect(a.perDay).toBeGreaterThan(10);
+    // one candidate without its trades kept: day by day until they are
+    farm.survivors[2].tape = undefined;
+    expect(farm.army(true)!.replay).toBeNull();
   });
 
   it('two strategies with the same result are one, whatever their blocks are called; a kept one never goes', () => {

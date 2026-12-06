@@ -41,7 +41,7 @@ import {
   type Option,
 } from '../lab/flow';
 import { applySend, takeSends, tuneWords, useLabInbox } from '../lab/bridge';
-import type { Params } from '../lab/library';
+import { SIGNAL_MAP, type Params } from '../lab/library';
 import { specNeeds, testedStats } from '../lab/live';
 import { ncdf } from '../lab/stats';
 import { startLabLink, useLab, type LabTest } from '../lab/store';
@@ -267,7 +267,7 @@ export function BotBuilder({ config: raw, setConfig }: PanelProps<BotConfig>) {
     setMsg('');
     setDeployed(false);
     desktop!.lab
-      .test(b.spec, { timeframe: b.timeframe, years: b.years, coins: b.coins, funding: specNeeds(b.spec).funding })
+      .test(b.spec, { timeframe: b.timeframe as Exclude<typeof b.timeframe, '10s'>, years: b.years, coins: b.coins, funding: specNeeds(b.spec).funding })
       .then((r) => {
         setRes(r);
         setSel('test');
@@ -381,7 +381,7 @@ export function BotBuilder({ config: raw, setConfig }: PanelProps<BotConfig>) {
       case 'style':
         return (
           <Group title="How long trades last">
-            {STYLES.map((s) => (
+            {STYLES.filter((s) => !s.farmOnly).map((s) => (
               <OptionRow key={s.id} id={s.id} radio on={c.style === s.id} name={s.name} plain={`${s.plain} ${s.timeframe} candles, ${historyWords(s)} of history.${s.note ? ` ${s.note}` : ''}`} explain={c.explain} onClick={() => set({ style: s.id })} />
             ))}
           </Group>
@@ -390,7 +390,7 @@ export function BotBuilder({ config: raw, setConfig }: PanelProps<BotConfig>) {
         return (
           <>
             {c.strategies.length > 1 && radio('How the strategies are joined', COMBINES, c.combine, (id) => set({ combine: id as Flow['combine'] }))}
-            {multi('strategies', STRATEGIES)}
+            {multi('strategies', STRATEGIES.filter((o) => !SIGNAL_MAP[o.signal]?.needsFlow))}
           </>
         );
       case 'model':

@@ -20,12 +20,13 @@
 import { randomUUID } from 'node:crypto';
 import { AmtEngine, INTRADAY_PRESET } from '../amt/engine.mjs';
 import { AGENT_NAME, CCOUNCIL_DEFAULTS, councilR, dirOf, features, MARK, oddsR, PROPOSERS, rClass, trainForest } from './brain.mjs';
-import { newBook, recordClose, RISK_DEFAULTS, riskGate, shiftBook, sizeTrade, updateBook } from './risk.mjs';
+import { corrOf, leanGate, leanOf, newBook, recordClose, RISK_DEFAULTS, riskGate, shiftBook, sizeTrade, updateBook } from './risk.mjs';
 import { atrOf, dailyTrendOf, manageTrend, Shadow, TREND_AGENT_DEFAULTS, trendCandidate } from './agents.mjs';
 import { entryStyle, MicroWatch, microVote } from './micro.mjs';
 import { settleEntry, settleTrade } from './settle.mjs';
 import { PaperArmy } from './paperArmy.mjs';
 import { TapeBars } from './tapeBars.mjs';
+import { FLOW_MS, FlowBars } from './flowBars.mjs';
 import { REGIME_WORDS, regimeNow } from '../../src/lab/regime.ts';
 import { liveDirection, liveMarket, liveSignal, manageLab, specNeeds } from '../../src/lab/live.ts';
 import { alignFunding, spliceCandles } from '../lab/lab.mjs';
@@ -40,6 +41,9 @@ export const labBarsFor = (tfH, features = false) => Math.min(12_000, Math.max(3
 
 const MIN = 60_000;
 const HOUR = 3_600_000;
+/** the 10-second order-flow candles' size in hours (strategies bred on them run on the swarm's own trade stream) */
+const FLOW_TFH = FLOW_MS / HOUR;
+const isFlowTf = (tfH) => Math.abs(tfH - FLOW_TFH) < 1e-9;
 
 export const CSWARM_DEFAULTS = {
   exchangeId: 'hyperliquid',
@@ -91,7 +95,7 @@ export class CryptoSwarm {
    * @param o.db { get(key), set(key, value) }
    * @param o.emit (channel, payload) => void — 'state' and 'event' to the app
    */
-  constructor({ ccxt, db, emit = () => {}, now = Date.now, log = () => {}, labDeployed = () => [], labShadow = () => [], onShadow = () => {}, onClosed = () => {}, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+  constructor({ ccxt, db, emit = () => {}, now = Date.now, log = () => {}, labDeployed = () => [], labShadow = () => [], onShadow = () => {}, onFlow = null, flowHistory = null, onClosed = () => {}, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
     this.ccxt = ccxt;
     /** waiting for a resting entry to fill (tests pass their own) */
     this.sleep = sleep;
@@ -103,6 +107,10 @@ export class CryptoSwarm {
     this.labShadow = labShadow;
     /** their records, for the edge finder (a second route to proven) */
     this.onShadow = onShadow;
+    /** 10-second order-flow candles as they close (flowBars.mjs), saved for the second-level order-flow rules: (coin, bars) => void */
+    this.onFlow = onFlow;
+    /** the saved 10-second candles of a coin since a time (oldest first), to warm up a 10-second strategy at start: (coin, from) => bars */
+    this.flowHistory = flowHistory;
     this.db = db;
     this.emitFn = emit;
     this.now = now;
@@ -146,6 +154,23 @@ export class CryptoSwarm {
   open(mode = this.mode) {
     return this.positions.filter((p) => !p.closedAt && p.mode === mode);
   }
+  /** how two coins move together: the correlation of their last 60 hourly returns (cached for an hour) */
+  corrCoins(a, b) {
+    const k = a < b ? `${a}|${b}` : `${b}|${a}`;
+    const hit = (this.corrCache ??= new Map()).get(k);
+    if (hit && this.now() - hit.at < HOUR) return hit.c;
+    const rets = (coin) => {
+      const h = this.coins.get(coin)?.hourly ?? [];
+      const out = [];
+      for (let i = 1; i < h.length; i++) if (h[i - 1].close > 0 && h[i].close > 0) out.push(Math.log(h[i].close / h[i - 1].close));
+      return out;
+    };
+    const c = corrOf(rets(a), rets(b));
+    // not known yet (too few candles): asked again next time, and counted as moving together meanwhile
+    if (c !== null) this.corrCache.set(k, { c, at: this.now() });
+    return c;
+  }
+
   openOn(coin) {
     return this.open().find((p) => p.coin === coin) ?? null;
   }
@@ -349,7 +374,7 @@ export class CryptoSwarm {
 
   setupCoin(coin) {
     const c = this.cfg;
-    const cs = { coin, symbol: symbolFor(coin, c.exchangeId), sid: `cswarm-${coin}`, price: NaN, funding: null, daily: null, dailyAt: 0, hourly: [], hourlyAt: 0, lastBar: 0, lab: {}, labLast: {}, engines: {}, busy: false, feed: 'connecting', feedError: null, micro: new MicroWatch(), tape: new TapeBars(), shadowLast: {} };
+    const cs = { coin, symbol: symbolFor(coin, c.exchangeId), sid: `cswarm-${coin}`, price: NaN, funding: null, daily: null, dailyAt: 0, hourly: [], hourlyAt: 0, lastBar: 0, lab: {}, labLast: {}, engines: {}, busy: false, feed: 'connecting', feedError: null, micro: new MicroWatch(), tape: new TapeBars(), flow: new FlowBars(), flowRecent: [], flowPending: [], shadowLast: {} };
     const eq = this.equity() > 0 ? this.equity() : c.paperStartUsd;
     for (const agent of ['auction']) {
       if (!c.agents[agent]) continue;
@@ -368,8 +393,13 @@ export class CryptoSwarm {
     if (!cs || !this.running) return;
     if (m.kind === 'status') {
       // candles from the stream count only while it is open without a break (tapeBars.mjs)
-      if (m.state === 'open' && cs.feed !== 'open') cs.tape.opened(this.now());
-      else if (m.state !== 'open') cs.tape.broke();
+      if (m.state === 'open' && cs.feed !== 'open') {
+        cs.tape.opened(this.now());
+        cs.flow.opened(this.now());
+      } else if (m.state !== 'open') {
+        cs.tape.broke();
+        cs.flow.broke();
+      }
       cs.feed = m.state;
       cs.feedError = m.error ?? null;
       if (m.state === 'error') this.sayOnce(`feed:${coin}`, 'guardian', `${coin} market data: ${m.error}`, 'warn', 5 * MIN);
@@ -389,6 +419,7 @@ export class CryptoSwarm {
       for (const t of m.trades) {
         cs.micro.onTrade(t);
         cs.tape.onTrade(t.t, t.p, t.q);
+        cs.flow.onTrade(t.t, t.p, t.q, t.s === 'buy');
       }
     for (const [agent, e] of Object.entries(cs.engines)) {
       if (m.kind === 'book') e.onBook(m.bids, m.asks);
@@ -460,6 +491,42 @@ export class CryptoSwarm {
     if (!this.running) return;
     const now = this.now();
     if (this.paperArmy.open.length) this.paperArmy.tick((coin) => this.coins.get(coin)?.price, now);
+    // the 10-second order-flow candles: each one as it closes (kept for the 10-second strategies), saved once a minute
+    const k = Math.floor(now / FLOW_MS);
+    if (k !== this.flowK) {
+      this.flowK = k;
+      let any = false;
+      for (const cs of this.coins.values()) {
+        const bars = cs.flow.take(now);
+        if (!bars.length) continue;
+        any = true;
+        cs.flowRecent.push(...bars);
+        if (cs.flowRecent.length > labBarsFor(FLOW_TFH) + 600) cs.flowRecent.splice(0, cs.flowRecent.length - labBarsFor(FLOW_TFH));
+        if (this.onFlow) cs.flowPending.push(...bars);
+      }
+      // the strategies bred on them look at every new candle, not once a minute
+      if (any && this.cfg.agents.lab !== false && !this.flowRun) {
+        this.flowRun = (async () => {
+          for (const cs of this.coins.values()) await this.labTick(cs, now, true);
+        })()
+          .catch((err) => this.logFn('warn', `10-second strategies: ${err?.message ?? err}`))
+          .finally(() => {
+            this.flowRun = null;
+          });
+      }
+    }
+    if (this.onFlow && now - (this.flowAt ?? 0) >= 60_000) {
+      this.flowAt = now;
+      for (const cs of this.coins.values()) {
+        if (!cs.flowPending.length) continue;
+        const bars = cs.flowPending.splice(0);
+        try {
+          this.onFlow(cs.coin, bars);
+        } catch (err) {
+          this.logFn('warn', `order-flow candles for ${cs.coin}: ${err?.message ?? err}`);
+        }
+      }
+    }
     for (const [coin, cs] of this.coins) for (const [agent, e] of Object.entries(cs.engines)) this.handle(coin, agent, e.tick(now));
     if (now - this.lastState >= 1000) this.pushState();
   }
@@ -493,7 +560,8 @@ export class CryptoSwarm {
           for (const e of Object.values(cs.engines)) e.setDaily(rows);
           cs.dailyAt = now;
         }
-        if (c.agents.trend && now - cs.hourlyAt >= 15 * MIN) {
+        // hourly candles: the trend agent's, and every coin's for how the coins move together (the army's lean)
+        if (now - cs.hourlyAt >= (c.agents.trend ? 15 * MIN : HOUR)) {
           cs.hourly = await this.ccxt.ohlcv(c.exchangeId, cs.symbol, '1h', 60);
           cs.hourlyAt = now;
         }
@@ -540,13 +608,14 @@ export class CryptoSwarm {
    * signals to the council, and closes its trade on an opposite signal when
    * its rules say so.
    */
-  async labTick(cs, now) {
-    const strategies = this.labDeployed().filter((d) => !d.coins?.length || d.coins.includes(cs.coin));
+  async labTick(cs, now, flowOnly = false) {
+    // the 10-second strategies run on every new 10-second candle (tick), the rest once a minute
+    const strategies = this.labDeployed().filter((d) => (!d.coins?.length || d.coins.includes(cs.coin)) && isFlowTf(d.tfH) === flowOnly);
     // the scalping army's recruits: paper-traded on every coin the swarm watches, never with an order
-    const recruits = (this.labShadow() ?? []).filter((r) => r?.id && r.spec && Number.isFinite(r.tfH));
+    const recruits = (this.labShadow() ?? []).filter((r) => r?.id && r.spec && Number.isFinite(r.tfH) && isFlowTf(r.tfH) === flowOnly);
     if (!strategies.length && !recruits.length) return;
     for (const tfH of [...new Set([...strategies, ...recruits].map((d) => d.tfH))]) {
-      const tf = tfH === 24 ? '1d' : tfH < 1 ? `${Math.round(tfH * 60)}m` : `${tfH}h`;
+      const tf = isFlowTf(tfH) ? '10s' : tfH === 24 ? '1d' : tfH < 1 ? `${Math.round(tfH * 60)}m` : `${tfH}h`;
       // look again soon enough to catch each candle's close: every minute on 15-minute candles, every ten on daily ones
       const every = Math.min(10 * MIN, Math.max(MIN, (tfH * HOUR) / 15));
       const L = (cs.lab[tfH] ??= { bars: [], at: 0, want: 0 });
@@ -555,8 +624,20 @@ export class CryptoSwarm {
       const needs = [...mine, ...mineR].map((d) => specNeeds(d.spec));
       const want = labBarsFor(tfH, needs.some((x) => x.features));
       try {
-        // the first look, or a newly deployed strategy that needs a longer history than is held
-        if (!L.bars.length || want > (L.want ?? 0)) {
+        if (isFlowTf(tfH)) {
+          // no exchange has these: the candles built from the trade stream, warmed at first with those saved earlier
+          if (!cs.flowWarm && this.flowHistory) {
+            cs.flowWarm = true;
+            const old = (await this.flowHistory(cs.coin, now - want * FLOW_MS)) ?? [];
+            const first = cs.flowRecent[0]?.time ?? Infinity;
+            cs.flowRecent.unshift(...old.filter((b) => b.time < first));
+          }
+          const last = L.bars[L.bars.length - 1]?.time ?? 0;
+          L.bars = cs.flowRecent.slice(-want);
+          L.at = now;
+          if ((L.bars[L.bars.length - 1]?.time ?? 0) <= last) continue;
+        } else if (!L.bars.length || want > (L.want ?? 0)) {
+          // the first look, or a newly deployed strategy that needs a longer history than is held
           L.bars = await this.labHistory(cs.coin, cs.symbol, tf, tfH, now, want);
           L.at = now;
           L.want = want;
@@ -792,7 +873,7 @@ export class CryptoSwarm {
     const equity = this.equity();
     const book = this.book();
     const open = this.open();
-    const gate = riskGate(book, equity, open.length, c.risk, t);
+    const gate = riskGate(book, equity, open.length, c.risk, t) ?? leanGate(open, cand, (a, b) => this.corrCoins(a, b), c.risk);
     const size = gate ? null : sizeTrade({ price: p.price, stop: p.stop, side: p.side, equity, book, openNotional: open.reduce((a, q) => a + q.notional, 0), expR: odds.expR, maxLev: c.risk.perCoinLeverage, sizeMult: p.sizeMult, probation: p.probation }, c.risk);
     const sizeNote = size && !size.skip ? `risking ${size.riskPct.toFixed(2)}% of the account (${usd(size.riskUsd)}) on a ${usd(size.notional)} position, ${size.lev.toFixed(1)}× the account${size.why ? ` — ${size.why}` : ''}` : '';
     const v = councilR({ cand, odds, riskGate: gate ?? size?.skip ?? null, sizeNote }, c.council);
@@ -1308,6 +1389,8 @@ export class CryptoSwarm {
       open: this.open().map(({ x: _x, closing: _c, syncing: _s, ...p }) => ({ ...p, upnl: this.upnl(p), price: this.coins.get(p.coin)?.price ?? null })),
       closed: closed.slice(-40).reverse().map(({ x: _x, ...p }) => p),
       totals: { trades: closed.length, wins: closed.filter((p) => p.pnl > 0).length, pnl: closed.reduce((s, p) => s + p.pnl, 0) },
+      /** the army's lean: positions long and short now, and the most allowed on one side across coins that move together */
+      lean: leanOf(this.open(), this.cfg.risk),
       byAgent,
       labBook: this.labBook,
       /** live: where the swarm's record and the exchange's positions differ (reconcileLive) */

@@ -153,7 +153,7 @@ describe('the 5-minute pace', () => {
     expect(Math.round(s.years * 365)).toBe(120);
     expect(s.like).toBe('scalp15');
     expect(paceIdOf('scalp5')).toBe('scalp');
-    expect(PACES.find((p) => p.id === 'scalp')!.styles).toEqual(['scalp1', 'scalp5', 'scalp15', 'scalp']);
+    expect(PACES.find((p) => p.id === 'scalp')!.styles).toEqual(['flow10', 'scalp1', 'scalp5', 'scalp15', 'scalp']);
   });
 
   it('the edge finder breeds on 1- and 5-minute candles unless told not to', () => {

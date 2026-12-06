@@ -614,12 +614,38 @@ describe('the high-frequency paces join saved settings', () => {
   };
   it('a farm that scalps also breeds on 1- and 5-minute candles; one that does not scalp is left as it is', () => {
     const a = saved({ v: 3, coins: ['BTC', 'ETH'], styles: ['scalp15', 'intraday', 'swing'] });
-    expect(a.farmCfg.styles).toEqual(['scalp5', 'scalp1', 'scalp15', 'intraday', 'swing']);
-    expect(a.farmCfg.v).toBe(4);
+    expect(a.farmCfg.styles).toEqual(['flow10', 'scalp5', 'scalp1', 'scalp15', 'intraday', 'swing']);
+    expect(a.farmCfg.v).toBe(5);
     const b = saved({ v: 3, coins: ['BTC'], styles: ['swing', 'position'] });
     expect(b.farmCfg.styles).toEqual(['swing', 'position']);
     // once saved under the new version, taking them off again sticks
     const c = saved({ v: 4, coins: ['BTC'], styles: ['scalp15'] });
     expect(c.farmCfg.styles).toEqual(['scalp15']);
+  });
+  it('a farm that scalps on 1- or 5-minute candles also breeds on the 10-second order-flow tape, once', () => {
+    expect(saved({ v: 4, coins: ['BTC'], styles: ['scalp1', 'swing'] }).farmCfg.styles).toEqual(['flow10', 'scalp1', 'swing']);
+    expect(saved({ v: 5, coins: ['BTC'], styles: ['scalp1', 'swing'] }).farmCfg.styles).toEqual(['scalp1', 'swing']);
+  });
+});
+
+describe('the 10-second order-flow pace', () => {
+  it('breeds on a coin with a day of order flow; a coin still building it is noted, never a data fault to retry', async () => {
+    const now = Date.UTC(2026, 11, 6);
+    const pack = (n) => {
+      const p = new Float64Array(n * 7);
+      for (let i = 0; i < n; i++) p.set([now - (n - i) * 10_000, 100, 100.1, 99.9, 100, 5, 2], i * 7);
+      return p;
+    };
+    const asked = [];
+    const lab = new LabService({ ccxt: {}, dir: mkdtempSync(join(tmpdir(), 'lab-')), emit: () => {}, makeWorker: inlineWorker, now: () => now, flowBars: async (coin, from) => (asked.push({ coin, from }), coin === 'BTC' ? pack(9000) : pack(1500)) });
+    const r = await lab.farmMarkets({ coins: ['BTC', 'ETH'], styles: ['flow10'], hl: false });
+    expect(r.markets['10s'].map((m) => m.coin)).toEqual(['BTC']);
+    expect(r.markets['10s'][0]).toMatchObject({ w: 7, funding: null });
+    expect(r.missing).toEqual([]);
+    expect(r.building).toEqual(['ETH 4 h']);
+    // fourteen days asked for
+    expect(asked[0].from).toBe(now - 14 * 86_400_000);
+    lab.farmHealth(r);
+    expect(lab.farmData).toMatchObject({ ok: true, tries: 0, building: ['ETH 4 h'] });
   });
 });

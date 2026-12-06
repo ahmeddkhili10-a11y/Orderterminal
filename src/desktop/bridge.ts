@@ -586,6 +586,9 @@ export interface CSwarmRisk {
   maxLeverage: number;
   perCoinLeverage: number;
   maxOpen: number;
+  /** at most this many positions on one side across coins that move together (0: half the slots, at least two) */
+  maxLean?: number;
+  leanCorr?: number;
   dailyLossPct: number;
   ddCut1: number;
   ddCut2: number;
@@ -623,6 +626,8 @@ export interface CSwarmState {
   open: CSwarmPosition[];
   closed: CSwarmPosition[];
   totals: { trades: number; wins: number; pnl: number };
+  /** the army's lean: positions long and short now, and the most allowed on one side across coins that move together */
+  lean?: { long: number; short: number; cap: number };
   byAgent: Record<'auction' | 'trend', { trades: number; wins: number; pnl: number; avgR: number | null }>;
   /** per deployed Lab strategy: what the council did with its signals, and what the blocked ones would have made (R) */
   labBook?: Record<string, LabBook>;

@@ -714,6 +714,13 @@ export const PAPERS: Record<string, Paper> = {
     venue: 'arXiv preprint 2607.09426 (not peer-reviewed)',
     finding: 'On six Binance perpetual futures, volume and volatility burst at the minute, five-minute and above all quarter-hour marks — algorithms on a clock. Order imbalance in a quarter-hour\'s first moments predicts returns over the next four to twelve hours. An independent rebuild found the pattern real but hard to trade after costs.',
   },
+  ofprac: {
+    id: 'ofprac',
+    cite: 'Order-flow (footprint) trading practice',
+    title: 'Absorption, stop runs and delta divergence read from the tape',
+    venue: 'Practitioner method used by futures order-flow traders — not peer-reviewed',
+    finding: 'Reads each trade’s aggressor: heavy aggression that fails to move price (absorption), bursts through highs and lows that snap back (stop runs) and new highs without new buying (delta divergence). Unverified claims: the Lab tests each on crypto, with costs, on data it never saw.',
+  },
   elo16: {
     id: 'elo16',
     cite: 'Easley, López de Prado & O\'Hara (2016)',

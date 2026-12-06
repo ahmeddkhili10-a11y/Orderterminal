@@ -44,8 +44,8 @@ const nameIn = (s: LabSend): string | null => {
 
 /** the trading style whose candles and usual holding time are nearest a model's own */
 export function styleFor(tfH: number, horizonH: number): StyleId {
-  const same = STYLES.filter((s) => s.tfH === tfH);
-  const pool = same.length ? same : STYLES;
+  const same = STYLES.filter((s) => s.tfH === tfH && !s.farmOnly);
+  const pool = same.length ? same : STYLES.filter((s) => !s.farmOnly);
   return pool.reduce((best, s) => (Math.abs(Math.log(s.holdH / horizonH)) < Math.abs(Math.log(best.holdH / horizonH)) ? s : best)).id;
 }
 

@@ -26,7 +26,9 @@ export const LAB_DEFAULTS = {
   meta: true,
   funding: true,
 };
-export const TF_H = { '1m': 1 / 60, '5m': 1 / 12, '15m': 0.25, '1h': 1, '4h': 4, '1d': 24 };
+export const TF_H = { '10s': 10 / 3600, '1m': 1 / 60, '5m': 1 / 12, '15m': 0.25, '1h': 1, '4h': 4, '1d': 24 };
+/** the second-level order-flow pace: 10-second candles with aggressive buy volume, built from trades (never an exchange download) */
+export const FLOW_TF = '10s';
 /** the most history worth downloading per timeframe, in years (a year of 15-minute candles is 35,000 of them) */
 export const MAX_YEARS = { '1m': 30 / 365, '5m': 120 / 365, '15m': 1 };
 /**
@@ -130,6 +132,12 @@ export function packMarkets(byTf) {
     Object.entries(byTf).map(([tf, ms]) => [
       tf,
       ms.map((m) => {
+        // already packed (10-second order-flow candles, seven numbers each): a copy is handed over
+        if (m.packed) {
+          const copy = m.packed.slice();
+          transfer.push(copy.buffer);
+          return { coin: m.coin, tfH: m.tfH, packed: copy, w: m.w ?? 7, funding: null };
+        }
         const n = m.bars.length;
         const packed = new Float64Array(n * 6);
         for (let i = 0, k = 0; i < n; i++, k += 6) {
@@ -166,6 +174,8 @@ export class LabService {
     this.now = o.now ?? Date.now;
     /** the costs measured on your live trades (assumed costs in, the costs to test with out) */
     this.costsFn = o.costs ?? null;
+    /** a coin's 10-second order-flow candles since a time, packed seven numbers each (the database worker): (coin, from) => Promise<Float64Array> */
+    this.flowFn = o.flowBars ?? null;
     /** told when the edge finder's engine dies (it restarts by itself) */
     this.onTrouble = o.onTrouble ?? (() => {});
     mkdirSync(join(this.dir, 'cache'), { recursive: true });
@@ -193,7 +203,9 @@ export class LabService {
     // settings from before the high-frequency paces: a farm that scalps also breeds on 1- and 5-minute candles
     if (farm?.cfg && !(farm.cfg.v >= 4) && this.farmCfg.styles.some((x) => x === 'scalp' || x === 'scalp15'))
       for (const id of ['scalp1', 'scalp5']) if (!this.farmCfg.styles.includes(id)) this.farmCfg.styles = [id, ...this.farmCfg.styles];
-    this.farmCfg.v = 4;
+    // settings from before the order-flow pace: a farm that scalps fast also breeds on the 10-second tape
+    if (farm?.cfg && !(farm.cfg.v >= 5) && this.farmCfg.styles.some((x) => x === 'scalp1' || x === 'scalp5') && !this.farmCfg.styles.includes('flow10')) this.farmCfg.styles = ['flow10', ...this.farmCfg.styles];
+    this.farmCfg.v = 5;
     this.farmCfg.coins = this.farmCfg.coins.slice(0, FARM_MAX_COINS);
     this.farmSnap = farm?.state ? { ...farm.state, running: false } : null;
     this.farmW = null;
@@ -291,6 +303,8 @@ export class LabService {
     const out = {};
     const stale = [];
     const missing = [];
+    // the 10-second order flow the swarm is still building: waited for, never retried as a fault
+    const building = [];
     // coins tested on Hyperliquid's own recent prices, and those it could not give
     const hlOn = [];
     const hlOff = [];
@@ -303,7 +317,25 @@ export class LabService {
     const late = [];
     const behind = (tf, bars) => this.now() - (bars[bars.length - 1].time + TF_H[tf] * HOUR);
     const isLate = (tf, bars) => behind(tf, bars) < Math.max(2 * TF_H[tf], 2) * HOUR;
+    // the 10-second order-flow candles: from the swarm's saved candles and the terminal's recorded trades, never downloaded
+    if (years[FLOW_TF]) {
+      const ms = [];
+      for (const coin of cfg.coins) {
+        try {
+          const packed = this.flowFn ? await this.flowFn(coin, this.now() - years[FLOW_TF] * 365 * 24 * HOUR) : null;
+          // under a day of them is not enough to breed on yet
+          if (packed && packed.length / 7 >= 8640) ms.push({ coin, tfH: TF_H[FLOW_TF], packed, w: 7, funding: null, newest: packed[packed.length - 7] });
+          else building.push(`${coin} ${packed ? Math.floor(packed.length / 7 / 360) : 0} h`);
+        } catch (err) {
+          error ||= String(err?.message ?? err);
+          const last = this.farmLast?.[FLOW_TF]?.find((m) => m.coin === coin);
+          if (last) ms.push(last);
+        }
+      }
+      if (ms.length) out[FLOW_TF] = ms;
+    }
     for (const [tf, yrs] of Object.entries(years)) {
+      if (tf === FLOW_TF) continue;
       // several coins at once (four at a time): one after another, every slow answer held up all
       // the rest. Hyperliquid's requests still share the app's one budget (hlGate.mjs).
       let done = 0;
@@ -361,6 +393,7 @@ export class LabService {
     // the confirmation coins: the long history alone (no Hyperliquid join, no funding); a coin that cannot be had is left out
     const confirm = {};
     for (const [tf, yrs] of Object.entries(years)) {
+      if (tf === FLOW_TF) continue;
       const ms = (
         await inPool(confirmCoins(cfg.coins), 3, async (coin) => {
           const last = this.farmConfirm?.[tf]?.find((m) => m.coin === coin);
@@ -377,7 +410,7 @@ export class LabService {
     this.farmConfirm = confirm;
     this.farmNote = '';
     this.farmLast = out;
-    return { markets: out, confirm, stale, missing, late, error: error.slice(0, 300), hl: useHl ? { on: hlOn, off: hlOff, error: hlError.slice(0, 200) } : null };
+    return { markets: out, confirm, stale, missing, late, building, error: error.slice(0, 300), hl: useHl ? { on: hlOn, off: hlOff, error: hlError.slice(0, 200) } : null };
   }
 
   /** how the edge finder's data is doing, for the screen */
@@ -390,6 +423,7 @@ export class LabService {
       missing: r.missing,
       // a refresh missed but the candles are still recent (under three candles old): retried on the usual clock
       late: r.late ?? [],
+      building: r.building ?? [],
       lateError: r.late?.length ? r.error : '',
       error: ok ? '' : r.error,
       // the exchange asked us to slow down: the next try waits longer
@@ -515,7 +549,7 @@ export class LabService {
       else pinned.delete(id);
       this.farmSaved = { ...this.farmSaved, pinned: [...pinned] };
       this.farmSaveText = null;
-      if (this.farmSnap) this.farmSnap = { ...this.farmSnap, kept: (this.farmSaved.survivors ?? []).filter((s) => pinned.has(s.id)).map((s) => ({ ...s, daily: undefined, forward: s.forward ? { ...s.forward, daily: undefined } : null })) };
+      if (this.farmSnap) this.farmSnap = { ...this.farmSnap, kept: (this.farmSaved.survivors ?? []).filter((s) => pinned.has(s.id)).map((s) => ({ ...s, daily: undefined, tape: undefined, forward: s.forward ? { ...s.forward, daily: undefined, tape: undefined } : null })) };
       this.farmPersist();
       this.farmPush(null);
     }
@@ -551,7 +585,8 @@ export class LabService {
   /** the newest candle the farm holds */
   farmNewest() {
     let t = 0;
-    for (const ms of Object.values(this.farmLast ?? {})) for (const m of ms) t = Math.max(t, m.bars[m.bars.length - 1]?.time ?? 0);
+    // 10-second candles count by the half hour (sent along with the other paces' fresh candles, not every few seconds)
+    for (const ms of Object.values(this.farmLast ?? {})) for (const m of ms) t = Math.max(t, m.packed ? Math.floor((m.newest ?? 0) / 1_800_000) * 1_800_000 : m.bars[m.bars.length - 1]?.time ?? 0);
     return t;
   }
 

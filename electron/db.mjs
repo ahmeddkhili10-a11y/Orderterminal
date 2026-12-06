@@ -62,6 +62,17 @@ CREATE TABLE IF NOT EXISTS orders_log (
   message TEXT
 );
 CREATE INDEX IF NOT EXISTS orders_log_t ON orders_log(t);
+CREATE TABLE IF NOT EXISTS flow_bars (
+  coin TEXT NOT NULL,
+  t INTEGER NOT NULL,
+  o REAL NOT NULL,
+  h REAL NOT NULL,
+  l REAL NOT NULL,
+  c REAL NOT NULL,
+  v REAL NOT NULL,
+  bv REAL NOT NULL,
+  PRIMARY KEY (coin, t)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS amt_trades (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   bot_id TEXT NOT NULL,
@@ -408,6 +419,33 @@ export class Db {
   }
   vacuum() {
     this.db.exec('VACUUM');
+  }
+  /** 10-second order-flow candles (cswarm/flowBars.mjs): saved as they close; a candle already saved is kept */
+  recordFlowBars(coin, bars) {
+    if (!bars?.length) return 0;
+    const ins = (this.insFlow ??= this.db.prepare('INSERT OR IGNORE INTO flow_bars (coin, t, o, h, l, c, v, bv) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'));
+    this.db.exec('BEGIN');
+    try {
+      for (const b of bars) ins.run(coin, Math.round(b.time), b.open, b.high, b.low, b.close, b.volume, b.buyVol);
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+    return bars.length;
+  }
+  flowBars(coin, from = 0) {
+    return this.db
+      .prepare('SELECT t, o, h, l, c, v, bv FROM flow_bars WHERE coin = ? AND t >= ? ORDER BY t')
+      .all(coin, from)
+      .map((r) => ({ time: r.t, open: r.o, high: r.h, low: r.l, close: r.c, volume: r.v, buyVol: r.bv }));
+  }
+  /** per coin: how many 10-second candles, from when to when */
+  flowStats() {
+    return this.db.prepare('SELECT coin, COUNT(*) AS n, MIN(t) AS first, MAX(t) AS last FROM flow_bars GROUP BY coin ORDER BY coin').all().map((r) => ({ ...r, n: Number(r.n) }));
+  }
+  pruneFlowBars(olderThan) {
+    return Number(this.db.prepare('DELETE FROM flow_bars WHERE t < ?').run(olderThan).changes);
   }
 
   // ---- wallets ----

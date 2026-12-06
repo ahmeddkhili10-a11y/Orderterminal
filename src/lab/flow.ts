@@ -22,14 +22,14 @@
 import { regimeSide, type Combine, type RuleRef, type Sizing, type StrategySpec } from './backtest';
 import { EXIT_DEFAULT, FILTER_MAP, SIGNAL_MAP, type Family, type Params } from './library';
 
-export type StyleId = 'scalp1' | 'scalp5' | 'scalp15' | 'intraday15' | 'scalp' | 'intraday' | 'swing' | 'week' | 'position' | 'hold';
+export type StyleId = 'flow10' | 'scalp1' | 'scalp5' | 'scalp15' | 'intraday15' | 'scalp' | 'intraday' | 'swing' | 'week' | 'position' | 'hold';
 
 export interface Style {
   id: StyleId;
   name: string;
   /** what it means, in one line */
   plain: string;
-  timeframe: '1m' | '5m' | '15m' | '1h' | '4h' | '1d';
+  timeframe: '10s' | '1m' | '5m' | '15m' | '1h' | '4h' | '1d';
   tfH: number;
   /** the style whose picks suit this one too (the 15-minute styles take the hourly ones' advice) */
   like?: StyleId;
@@ -43,9 +43,12 @@ export interface Style {
   stop: number;
   /** a note, when the style has a caveat */
   note?: string;
+  /** only the edge finder breeds at this pace (its candles are built from recorded trades, not downloaded) */
+  farmOnly?: boolean;
 }
 
 export const STYLES: Style[] = [
+  { id: 'flow10', name: 'Order flow — 10-second candles, seconds to minutes', plain: 'The tape itself: 10-second candles built from every trade, so each knows how much was aggressive buying and selling. Absorption, stop sweeps and delta divergence, held for seconds to a few minutes.', timeframe: '10s', tfH: 10 / 3600, years: 14 / 365, L: 0.1, holdH: 0.1, stop: 1.5, farmOnly: true, note: 'No exchange sells this history: it is built from the trades the swarm streams while it runs (and the trades the charts recorded), so it starts with a day or two and grows — gaps are left out, never guessed. Costs decide everything at this speed: every test charges double slippage on top of the fees and acts only at the next candle, and most ideas do not survive that.' },
   { id: 'scalp1', name: 'Scalping — 1-minute candles, minutes', plain: 'The fastest pace: trades over within minutes on 1-minute candles, built on the same rules as the other paces.', timeframe: '1m', tfH: 1 / 60, years: 30 / 365, L: 15, holdH: 0.5, stop: 1.5, like: 'scalp15', note: 'Thirty days of 1-minute candles (43,000). Costs decide everything at this speed: every test charges double slippage on top of the fees, and the signal is only acted on at the next candle — the edge has to survive that.' },
   { id: 'scalp5', name: 'Scalping — 5-minute candles, minutes to an hour', plain: 'Fast scalping on 5-minute candles: several trades a day per coin, each over within about an hour.', timeframe: '5m', tfH: 1 / 12, years: 120 / 365, L: 12, holdH: 1, stop: 1.5, like: 'scalp15', note: 'Four months of 5-minute candles (34,500). At this speed costs decide everything: every test charges double slippage on top of the fees, and the signal is only acted on at the next candle.' },
   { id: 'scalp15', name: 'Scalping — 15-minute candles, minutes to hours', plain: 'The fastest the Lab trades: many trades a day on 15-minute candles, each over within a couple of hours.', timeframe: '15m', tfH: 0.25, years: 0.5, L: 3, holdH: 2, stop: 1.5, like: 'scalp', note: 'Six months of history (17,000 candles). At this speed fees and slippage take a large share of every trade — the test counts them, and many ideas that look good on a chart do not survive them.' },
@@ -174,6 +177,9 @@ export const STRATEGIES: StrategyOption[] = [
   // against bitcoin
   { id: 'pairs', group: 'Against bitcoin (relative value)', name: 'Pairs trade: the coin against bitcoin', plain: 'Coins move with bitcoin. When a coin gets unusually cheap against bitcoin it buys the coin, when unusually rich it sells — betting the gap closes. Add the bitcoin hedge (Risk) to make it a true market-neutral pairs trade.', suits: ['scalp', 'intraday', 'swing'], signal: 'pairs', nature: 'event', needsBtc: true, params: (s) => ({ window: clamp(s.L * 7, fl(s, 168), 720), k: 2 }) },
   // high frequency: rules built for 1- and 5-minute candles
+  { id: 'absorb', group: 'Order flow (10-second tape)', name: 'Absorption', plain: 'A burst of aggressive selling that fails to push price down means a big buyer is soaking it up — buy when the sellers run out (and the mirror). Read from the real trades.', suits: ['flow10'], signal: 'absorb', nature: 'event', holdH: 0.1, params: () => ({ m: 3, th: 0.3, k: 2.5 }) },
+  { id: 'fsweep', group: 'Order flow (10-second tape)', name: 'Stop sweep', plain: 'Price bursts past a recent high on a rush of market buying (the stops firing) and closes back inside: the stops were taken and nobody followed — sell (and the mirror below a low).', suits: ['flow10'], signal: 'fsweep', nature: 'event', holdH: 0.15, params: () => ({ m: 15, k: 3 }) },
+  { id: 'ddiv', group: 'Order flow (10-second tape)', name: 'Delta divergence', plain: 'A new high made with less aggressive buying than the last one (cumulative delta below its own peak) is liable to fail — sell it; buy the mirror at a new low sellers did not make.', suits: ['flow10'], signal: 'ddiv', nature: 'event', holdH: 0.1, params: () => ({ m: 5, th: 0.1 }) },
   { id: 'ofi', group: 'Order flow (high frequency)', name: 'Order-flow pressure (bulk volume)', plain: 'Estimates who is buying and selling aggressively from each candle\'s move and volume; trades with the flow while the last few candles lean hard one way. Built for 1- and 5-minute candles.', suits: ['scalp15', 'scalp', 'intraday15'], signal: 'ofi', nature: 'state', holdH: 1, params: (s) => ({ n: s.tfH < 0.1 ? 15 : s.tfH < 1 ? 8 : 4, th: 0.35 }) },
   { id: 'qhour', group: 'Order flow (high frequency)', name: 'Quarter-hour opening flow', plain: 'Trading algorithms run on the clock: a strong move in the first minute of a quarter-hour (:00, :15, :30, :45) sets the side for the next hours (a 2026 study on Binance futures). Needs 1- or 5-minute candles.', suits: ['scalp15', 'intraday15'], signal: 'qhour', nature: 'state', holdH: 4, params: () => ({ k: 1.5, hold: 4, vol: 1 }) },
   { id: 'nyorb5', group: 'Intraday (the day’s own structure)', name: 'US-open range breakout (first 5 minutes)', plain: 'The first minutes after the US stock market opens (9:30 New York) set a range; trades the first close beyond it, in that direction, until the US close. The 5-minute version did best in the research. Needs 1-, 5- or 15-minute candles.', suits: ['scalp15', 'intraday15'], signal: 'nyorb5', nature: 'event', holdH: 6.5, params: (s) => ({ m: s.tfH <= 1 / 12 + 1e-9 ? 5 : 15 }) },

@@ -4,7 +4,39 @@
 // keeping the write-ahead log small. It opens its own connections; the main
 // process keeps one for the small, quick reads and writes.
 import { parentPort } from 'node:worker_threads';
-import { openConnection, pruneChunked, readColumnsFromFile, recordChunked } from './db.mjs';
+import { openConnection, pruneChunked, readColumns, readColumnsFromFile, recordChunked } from './db.mjs';
+import { flowFromTrades, joinFlow } from './cswarm/flowBars.mjs';
+
+/**
+ * A coin's 10-second order-flow candles since `from`, packed seven numbers a candle (time, open,
+ * high, low, close, volume, buy volume): those the swarm saved, joined with any built from the
+ * trades the terminal recorded for its charts (Hyperliquid's, the swarm's exchange).
+ */
+async function flowOf(file, coin, from) {
+  const sql = openConnection(file, true);
+  try {
+    const saved = sql
+      .prepare('SELECT t, o, h, l, c, v, bv FROM flow_bars WHERE coin = ? AND t >= ? ORDER BY t')
+      .all(coin, from)
+      .map((r) => ({ time: r.t, open: r.o, high: r.h, low: r.l, close: r.c, volume: r.v, buyVol: r.bv }));
+    const cols = await readColumns(sql, 'hyperliquid', coin, from, Date.now(), 6_000_000, 100_000);
+    const bars = joinFlow(flowFromTrades(cols), saved);
+    const packed = new Float64Array(bars.length * 7);
+    for (let i = 0, k = 0; i < bars.length; i++, k += 7) {
+      const b = bars[i];
+      packed[k] = b.time;
+      packed[k + 1] = b.open;
+      packed[k + 2] = b.high;
+      packed[k + 3] = b.low;
+      packed[k + 4] = b.close;
+      packed[k + 5] = b.volume;
+      packed[k + 6] = b.buyVol;
+    }
+    return packed;
+  } finally {
+    sql.close();
+  }
+}
 
 /** typed arrays in shared memory, copied into plain buffers that can be handed over (and sent on to a window) */
 function plain(cols) {
@@ -43,6 +75,21 @@ parentPort.on('message', async (m) => {
       const sql = openConnection(m.file);
       try {
         parentPort.postMessage({ id: m.id, n: await recordChunked(sql, m.venue, m.symbol, m.rows) });
+      } finally {
+        sql.close();
+      }
+      return;
+    }
+    if (m.type === 'flow') {
+      const packed = await flowOf(m.file, m.coin, m.from);
+      parentPort.postMessage({ id: m.id, packed }, [packed.buffer]);
+      return;
+    }
+    if (m.type === 'flowPrune') {
+      const sql = openConnection(m.file);
+      try {
+        const deleted = Number(sql.prepare('DELETE FROM flow_bars WHERE t < ?').run(m.olderThan).changes);
+        parentPort.postMessage({ id: m.id, deleted });
       } finally {
         sql.close();
       }

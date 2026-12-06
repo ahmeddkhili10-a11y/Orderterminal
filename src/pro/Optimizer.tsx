@@ -36,7 +36,7 @@ export function Optimizer({ flow, test, tries, busy, onApply }: { flow: Flow; te
     setRunning(true);
     setErr('');
     desktop.lab
-      .optimize(specs, { timeframe: built.timeframe, years: built.years, coins: built.coins, funding: specs.some((s) => specNeeds(s.spec).funding) })
+      .optimize(specs, { timeframe: built.timeframe as Exclude<typeof built.timeframe, '10s'>, years: built.years, coins: built.coins, funding: specs.some((s) => specNeeds(s.spec).funding) })
       .then((scores) => setFound({ variants, scores }))
       .catch((e) => setErr(String(e?.message ?? e)))
       .finally(() => setRunning(false));

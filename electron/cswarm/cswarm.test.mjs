@@ -181,6 +181,20 @@ describe('crypto swarm', () => {
     expect(sw.state().totals.trades).toBe(1);
   });
 
+  it('the army never leans too far one way: a long on a coin that moves with two open longs is turned away at two a side', async () => {
+    const now = Date.UTC(2026, 10, 5, 12);
+    const ex = fakeExchange(now);
+    const sw = new CryptoSwarm({ ccxt: ex.ccxt, db: memDb(), now: () => now });
+    sw.setConfig({ coins: ['BTC', 'ETH', 'SOL'], agents: { auction: false, trend: false }, risk: { maxOpen: 6, maxLean: 2 } });
+    await sw.start();
+    for (const coin of ['BTC', 'ETH']) sw.positions.push({ id: coin, mode: 'paper', coin, side: 'buy', entry: 100, qty: 0.01, notional: 1, risk: 1, riskUsd: 0.01, stop: 99, openedAt: now });
+    sw.propose('SOL', 'trend', { side: 'buy', price: 50, stop: 49, target: 53, setup: 'x', why: 'y' });
+    expect(sw.openOn('SOL')).toBeNull();
+    expect(sw.lines.map((l) => l.text).join('\n')).toMatch(/already leans long on BTC, ETH — coins that move with SOL; at most 2 on one side/);
+    expect(sw.state().lean).toEqual({ long: 2, short: 0, cap: 2 });
+    await sw.stop();
+  });
+
   it('the risk manager stops it after the daily limit', async () => {
     let now = Date.UTC(2026, 10, 5, 12);
     const ex = fakeExchange(now);
@@ -488,5 +502,49 @@ describe('v2.5: regimes, and the army’s recruits on paper', () => {
     await sw.slow();
     expect(shadowed.at(-1).rec1).toMatchObject({ trades: 1, winRate: 0 });
     expect(shadowed.at(-1).rec1.ret).toBeLessThan(0);
+  });
+});
+
+describe('v2.6: strategies bred on 10-second order flow run on the swarm’s own trade stream', () => {
+  it('each closed 10-second candle is saved, and a 10-second recruit reads it at once — warmed from the saved ones, no exchange history asked', async () => {
+    const S = 10_000;
+    const T0 = Date.UTC(2026, 11, 5, 12);
+    // quiet saved candles, then three minutes of heavy selling that does not move price (absorption)
+    const hist = Array.from({ length: 1200 }, (_, i) => ({ time: T0 + i * S, open: 100, high: 100.01, low: 99.99, close: 100 + (i % 3) * 0.001, volume: 10, buyVol: 5 }));
+    const { ctxOf, SIGNAL_MAP } = await import('../../src/lab/library.ts');
+    for (let i = 1000; i < 1018; i++) hist[i] = { ...hist[i], open: 100, high: 100.01, low: 99.99, close: 100, volume: 60, buyVol: 6 };
+    const p = { m: 3, th: 0.3, k: 1.5 };
+    const out = SIGNAL_MAP.absorb.compute(ctxOf({ coin: 'ETH', tfH: S / HOUR, bars: hist, funding: null }), p);
+    const hit = out.findIndex((x) => x !== 0);
+    expect(out[hit]).toBe(1);
+    let now = T0 + hit * S - 1;
+    const ex = fakeExchange(now);
+    ex.ccxt.history = vi.fn(async () => []);
+    const saved = [];
+    const recruit = { id: 'flow1', name: 'absorb · x', tfH: S / HOUR, blocked: [], spec: { name: 'absorb · x', signal: { id: 'absorb', p }, filters: [], exit: { stopAtr: 1.5, targetR: 1.5, trailAtr: 0, maxBars: 36, onFlip: false, stopVol: 0 }, sides: 'both' } };
+    sw = new CryptoSwarm({
+      ccxt: ex.ccxt,
+      db: memDb(),
+      now: () => now,
+      labShadow: () => [recruit],
+      onFlow: (coin, bars) => saved.push({ coin, bars }),
+      flowHistory: async (_coin, from) => hist.slice(0, hit).filter((b) => b.time >= from),
+    });
+    sw.setConfig({ coins: ['ETH'], agents: { auction: false, trend: false, lab: true } });
+    sw.setMode('paper');
+    await sw.start();
+    const emit = ex.subs.get('ETH/USDC:USDC');
+    emit({ kind: 'status', state: 'open' });
+    // the signal candle arrives as trades: 6 bought, 54 sold, at 100
+    emit({ kind: 'trades', trades: [{ p: 100, q: 6, s: 'buy', t: T0 + hit * S + 100 }, { p: 100, q: 54, s: 'sell', t: T0 + hit * S + 200 }] });
+    now = T0 + (hit + 1) * S + 5;
+    sw.tick();
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toMatchObject({ coin: 'ETH', bars: [{ time: T0 + hit * S, volume: 60, buyVol: 6, close: 100 }] });
+    await sw.flowRun;
+    expect(sw.paperArmy.open).toHaveLength(1);
+    expect(sw.paperArmy.open[0]).toMatchObject({ rid: 'flow1', coin: 'ETH', side: 'buy' });
+    expect(ex.ccxt.history).not.toHaveBeenCalled();
+    expect(ex.ccxt.placeOrder).not.toHaveBeenCalled();
   });
 });

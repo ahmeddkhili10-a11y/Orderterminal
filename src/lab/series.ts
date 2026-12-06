@@ -10,6 +10,8 @@ export interface Bar {
   low: number;
   close: number;
   volume: number;
+  /** aggressive buying in the candle (only candles built from trades: the 10-second order-flow candles) */
+  buyVol?: number;
 }
 
 export const closes = (b: Bar[]) => Float64Array.from(b, (x) => x.close);

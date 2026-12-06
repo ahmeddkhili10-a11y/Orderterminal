@@ -178,6 +178,7 @@ export function armyText(a, { title, swarm } = {}) {
         ...(Number.isFinite(a.perDay) ? [['Trades a day', `≈ ${a.perDay.toFixed(a.perDay < 10 ? 1 : 0)}`]] : []),
         ['Move together', num(a.corr)],
       ]),
+      a.replay ? note(`Tested trade by trade: every member's trades replayed under the swarm's rules — ${a.replay.taken} taken; lost: ${a.replay.lost.coin} to a coin already held, ${a.replay.lost.slots} to full slots, ${a.replay.lost.lean} to leaning too far one way. At most ${a.replay.peak} open at once.`) : null,
     ]),
     section('⚡ The members', members),
     section('🧭 If you deploy it', bullets([
